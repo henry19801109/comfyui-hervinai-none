@@ -27,7 +27,7 @@ BatchImagesEmptyHervinai —— 空输入安全的多图 / 视频 / 音频汇聚
 ``video``              VIDEO           ``video0`` 原样透传；没接就是 ``None``。
 ``audio1`` / ``audio2``  AUDIO         第 2/3 路音频原样透传；没接是 ``None``。
 ``video1`` / ``video2``  VIDEO         第 2/3 路视频原样透传；没接是 ``None``。
-``image_count``        INT             批次里**图片**的张数（不含视频帧）。
+``image_count``        INT             批次里**图片占的行数**（不含视频帧）。
 ``video0_count``       INT             ``video0`` 贡献的帧数。
 ``video1_count``       INT             ``video1`` 贡献的帧数。
 ``video2_count``       INT             ``video2`` 贡献的帧数。
@@ -69,8 +69,13 @@ list，而 AUDIO 是字典、VIDEO 是对象，都**没法走列表输出**—�
 
 视频帧除了并进 ``images``，还要能分辨出哪些是视频帧。批次是一个张量，
 行内没法打标记，所以用**计数输出口**把布局暴露出去：
-``image_count`` 是图片张数（不含视频帧），``video0_count`` 等是各路
+``image_count`` 是图片占的**行数**（不含视频帧），``video0_count`` 等是各路
 视频贡献的帧数。任何一段的下标都能由此算出。
+
+> 计数一律按**行数**，不按**输入源个数**。一个 image 输入本身可能就是一个
+> 批次（``LoadVideoHervinai`` 的 IMAGE 输出、核心 ``Batch Images`` 的输出），
+> 它占多行；按个数统计会算少、布局的下标区间全错。
+> 四个计数口之和恒等于 ``images`` 批次的总行数。
 
 > 计数口**刻意用 INT 而不是 INT 列表**：INT 列表就是列表输出，
 > 下游会被按项映射逐个执行——那正是 v1.0.4 刚修掉的问题。
@@ -196,16 +201,25 @@ def _video_frames(video, max_frames: int):
     return images
 
 
-def _frame_count(frames) -> int:
-    """一段视频抽出了多少帧。
+def _row_count(tensor) -> int:
+    """一个 IMAGE 张量在批次里占多少行。
 
-    帧张量的形状是 ``[N, H, W, C]``，N 就是帧数。
+    张量形状是 ``[N, H, W, C]``，N 就是行数。
     拿不到就当 0（不 import torch，只做鸭子类型判断）。
+
+    ⚠️ 计数口径必须是**行数**，不能是**输入源个数**：
+    一个 image 输入本身可能就是批次（比如 LoadVideoHervinai 的 IMAGE 输出、
+    核心 Batch Images 的输出），它占 N 行而不是 1 行。
+    图片和视频两边都用这个函数，批次布局的下标区间才准。
     """
-    shape = getattr(frames, "shape", None)
+    shape = getattr(tensor, "shape", None)
     if not shape:
         return 0
     try:
+        ndim = getattr(tensor, "ndim", len(shape))
+        if ndim == 3:
+            # 单张图 [H,W,C] → 占 1 行（与 _merge_pad 里的 unsqueeze(0) 一致）
+            return 1
         return int(shape[0])
     except Exception:
         return 0
@@ -351,8 +365,11 @@ class BatchImagesEmptyHervinai:
                 # 原样收集：不缩放。输入本身是批次就整批并入。
                 items.append(value)
 
-        # 图片张数：视频帧在后面，先记下这个分界点。
-        image_count = len(items)
+        # 图片**行数**：视频帧排在后面，这个数就是图片区段的长度，
+        # 批次布局 `[图片×image_count][v0帧][v1帧][v2帧]` 的下标全靠它。
+        # ⚠️ 必须按行数统计而不是输入源个数——一个 image 输入本身
+        #    可能是批次（占多行），按个数统计会算少、布局全错。
+        image_count = sum(_row_count(t) for t in items)
 
         # ---- 视频：抽帧并入末尾；各路 VIDEO 口原样透传 ----
         videos = (("video0", video0), ("video1", video1), ("video2", video2))
@@ -366,7 +383,7 @@ class BatchImagesEmptyHervinai:
                 video_counts.append(0)
                 continue
             items.append(frames)
-            video_counts.append(_frame_count(frames))
+            video_counts.append(_row_count(frames))
 
         # ---- 音频：各路纯透传（用户确认：视频有音轨也不自动借用）----
         audio_outs = (

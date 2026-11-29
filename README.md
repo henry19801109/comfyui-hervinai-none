@@ -315,7 +315,7 @@ ComfyUI/
 | `video` | `VIDEO` | `video0` **原样透传** |
 | `audio1` / `audio2` | `AUDIO` | 第 2/3 路音频**原样透传** |
 | `video1` / `video2` | `VIDEO` | 第 2/3 路视频**原样透传** |
-| `image_count` | `INT` | 批次里**图片**的张数（不含视频帧） |
+| `image_count` | `INT` | 批次里**图片占的行数**（不含视频帧） |
 | `video0_count` | `INT` | `video0` 贡献了多少帧 |
 | `video1_count` | `INT` | `video1` 贡献了多少帧 |
 | `video2_count` | `INT` | `video2` 贡献了多少帧 |
@@ -346,6 +346,13 @@ ComfyUI/
 
 比如 `image_count=2`、`video0_count=5`，那批次里第 0~1 张是图片、
 第 2~6 张是 video0 的帧。
+
+> **计数按「行数」算，不是按「输入源个数」算。**
+> 一个 image 输入本身可能就是一个批次（比如 `LoadVideoHervinai` 的 IMAGE
+> 输出、核心 `Batch Images` 的输出），它占的是**多行**。
+> 所以 `image_count` 是所有图片输入的行数**总和**，
+> `image_count + video0_count + video1_count + video2_count` 正好等于
+> `images` 批次的总行数。
 
 > 计数口**刻意是 4 个独立的 INT，而不是 1 个 INT 列表**——
 > INT 列表本身就是列表输出，下游照样会被逐项执行，

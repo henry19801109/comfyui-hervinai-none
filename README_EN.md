@@ -341,7 +341,7 @@ the image group** (before the video / audio slots), so the canvas stays readable
 | `video` | `VIDEO` | `video0`, **passed through unchanged** |
 | `audio1` / `audio2` | `AUDIO` | the 2nd / 3rd audio input, **passed through unchanged** |
 | `video1` / `video2` | `VIDEO` | the 2nd / 3rd video input, **passed through unchanged** |
-| `image_count` | `INT` | how many **images** (not video frames) are in the batch |
+| `image_count` | `INT` | how many **rows the images occupy** in the batch (not video frames) |
 | `video0_count` | `INT` | how many frames `video0` contributed |
 | `video1_count` | `INT` | how many frames `video1` contributed |
 | `video2_count` | `INT` | how many frames `video2` contributed |
@@ -376,6 +376,13 @@ so the layout is exposed through **count outputs**. The indices are computable:
 
 For example, with `image_count=2` and `video0_count=5`, rows 0–1 are images and
 rows 2–6 are video0's frames.
+
+> **Counts are measured in rows, not in number of inputs.** An image input may
+> itself be a batch (e.g. the IMAGE output of `LoadVideoHervinai`, or core's
+> `Batch Images`), in which case it occupies **several rows**. So `image_count` is
+> the **sum of the rows** contributed by all image inputs, and
+> `image_count + video0_count + video1_count + video2_count` equals the total row
+> count of the `images` batch exactly.
 
 > The count outputs are deliberately **four separate INTs, not one INT list** —
 > an INT list is itself a list output, so the downstream node would run once per
