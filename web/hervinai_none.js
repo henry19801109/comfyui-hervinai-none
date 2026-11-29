@@ -880,6 +880,19 @@ app.registerExtension({
 //   - 加载已有工作流时，litegraph 会先还原序列化的 inputs
 //     （动态加的插槽也在里面），onConfigure 里再保证尾部有空槽。
 //
+// ⚠ 插槽顺序（v1.0.5 起）：
+//   后端现在还有静态的 video0..2 / audio0..2 插槽。动态的 imageN 必须
+//   **插在最后一个 image 插槽之后**，而不是 append 到 inputs 末尾——
+//   否则 image2 会排到 video0 后面，界面上图片区和视频区被隔开。
+//
+// ⚠ 为什么不能直接 splice(inputs)：
+//   往中间插入 / 删除输入槽会让后面所有槽位的下标（slot index）平移，
+//   而连线是按 **target_slot 下标**记的。不修正的话：
+//     - 保存工作流后重新打开，video0 上的线会接到 image2 上；
+//     - 界面上的线会画到错误的插槽。
+//   所以插入/删除后必须把受影响的连线 target_slot 一起搬过去。
+//   （litegraph 的 addInput/removeInput 只处理末尾，不处理中间的平移。）
+//
 // 后端配套：image2..imageN 不在 INPUT_TYPES 里声明，核心
 // get_input_data 对已连线的输入照样从上游缓存取值，**kwargs 接收。
 const BATCH_NODE_CLASS = "BatchImagesEmptyHervinai";
@@ -890,7 +903,87 @@ function batchImageInputs(node) {
     return (node.inputs || []).filter((i) => IMAGE_INPUT_RE.test(String(i?.name || "")));
 }
 
+/**
+ * 把一个输入槽插到指定位置，并修正后续槽位的连线 target_slot。
+ *
+ * @param {object} node    LiteGraph 节点
+ * @param {number} atIndex 插入位置（插在这个下标之前）
+ * @param {string} name    插槽名
+ * @param {string} type    插槽类型
+ */
+function insertInputAt(node, atIndex, name, type) {
+    const graph = node.graph;
+    const inputs = node.inputs || (node.inputs = []);
+
+    // 先用 litegraph 的正规接口建出这个槽（它会挂到 node 自身的列表上），
+    // 再把它挪到目标位置。addInput 总是加到末尾。
+    const created = node.addInput(name, type);
+    if (!created) return null;
+
+    // 挪动：从末尾摘掉，插到 atIndex。
+    const from = inputs.indexOf(created);
+    if (from >= 0) inputs.splice(from, 1);
+    inputs.splice(Math.max(0, Math.min(atIndex, inputs.length)), 0, created);
+
+    // 关键：修正被平移的连线 target_slot。
+    // 插到 atIndex 之后，原本下标 >= atIndex 的槽位全部 +1。
+    if (graph && typeof graph.getConnectionById === "function") {
+        for (const inp of inputs) {
+            if (inp === created) continue;
+            if (inp.link === null || inp.link === undefined) continue;
+            const link = graph.getConnectionById(inp.link);
+            if (!link) continue;
+            if (typeof link.target_slot !== "number") continue;
+            if (link.target_slot >= atIndex) link.target_slot += 1;
+        }
+    }
+    return created;
+}
+
+/**
+ * 删除指定下标的输入槽，并修正后续槽位的连线 target_slot。
+ */
+function removeInputAt(node, atIndex) {
+    const graph = node.graph;
+    const inputs = node.inputs || [];
+
+    // 先摘掉这个槽上的连线（否则删完 slot 悬空）。
+    // 真实 litegraph 的 removeInput 内部也会 disconnectInput，
+    // 这里是幂等的保险：graph.remove 会同时清掉 input.link。
+    const victim = inputs[atIndex];
+    if (victim && victim.link !== null && victim.link !== undefined && graph) {
+        if (typeof graph.remove === "function") graph.remove(victim.link);
+        else if (typeof graph.disconnectInput === "function") {
+            graph.disconnectInput(node, atIndex);
+        }
+    }
+
+    // ⚠ 不要靠返回值判断 removeInput 有没有真的删。
+    //   老版本 litegraph 的 removeInput 返回 undefined（但确实删了），
+    //   新版本返回 boolean。按返回值兜底会**删两次**，
+    //   第二次把紧挨着的下一个插槽（video0）误删掉。
+    // 所以改成比对数组长度：没变长说明它没删，才自己来。
+    const beforeLen = inputs.length;
+    node.removeInput(atIndex);
+    if (inputs.length === beforeLen) {
+        inputs.splice(atIndex, 1);
+    }
+
+    // 关键：修正被平移的连线 target_slot（删除后下标 -1）。
+    if (graph && typeof graph.getConnectionById === "function") {
+        for (const inp of inputs) {
+            if (inp.link === null || inp.link === undefined) continue;
+            const link = graph.getConnectionById(inp.link);
+            if (!link) continue;
+            if (typeof link.target_slot !== "number") continue;
+            if (link.target_slot > atIndex) link.target_slot -= 1;
+        }
+    }
+}
+
 // 保证「最后一个 imageN 已连接时，后面还有一个空槽」。
+// 新槽插在**最后一个 image 槽之后**（而不是 inputs 末尾），
+// 这样图片区始终连在一起，video/audio 区排在后面。
 function ensureTrailingImageInput(node) {
     const imgs = batchImageInputs(node);
     if (imgs.length === 0) {
@@ -906,7 +999,9 @@ function ensureTrailingImageInput(node) {
             const n = parseInt(String(i.name).slice(5), 10);
             if (!Number.isNaN(n) && n > maxN) maxN = n;
         }
-        node.addInput("image" + (maxN + 1), "IMAGE");
+        // 插在最后一个 image 槽之后 = 它的下标 + 1
+        const at = node.inputs.indexOf(last) + 1;
+        insertInputAt(node, at, "image" + (maxN + 1), "IMAGE");
     }
 }
 
@@ -920,9 +1015,9 @@ function pruneTrailingImageInputs(node) {
         const lastFree = last.link === null || last.link === undefined;
         const prevFree = prev.link === null || prev.link === undefined;
         if (lastFree && prevFree) {
-            const idx = (node.inputs || []).lastIndexOf(last);
+            const idx = node.inputs.lastIndexOf(last);
             if (idx < 0) break;
-            node.removeInput(idx);
+            removeInputAt(node, idx);
             imgs = batchImageInputs(node);
         } else {
             break;

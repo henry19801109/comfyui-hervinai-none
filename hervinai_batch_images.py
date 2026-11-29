@@ -10,21 +10,36 @@ BatchImagesEmptyHervinai —— 空输入安全的多图 / 视频 / 音频汇聚
 - 多图输入：``image0`` / ``image1`` 起步，前端在最后一个插槽被连上时
   自动新增 ``image2`` / ``image3`` / … / ``imageN``（见 web/hervinai_none.js
   里的 ``hervinai-none.batch-dynamic-inputs`` 扩展）。
-- 视频输入：``video``（VIDEO 类型），抽出的帧并入图像列表。
-- 音频输入：``audio``（AUDIO 类型），纯透传。
+- 多视频输入：``video0`` / ``video1`` / ``video2``（VIDEO 类型），
+  抽出的帧并入图像批次。
+- 多音频输入：``audio0`` / ``audio1`` / ``audio2``（AUDIO 类型），纯透传。
 - 全部输入都可以是空的，节点不报错。
 
 输出
 ----
-================  ==============  ==========================================
-端口              类型            说明
-================  ==============  ==========================================
-``images``        IMAGE（批次）   所有输入图**补边对齐后拼成单一批次**
-                                  ``[N, H, W, C]``，**不缩放**（像素不变形，
-                                  只是空白补边）。下游一次收全部图。
-``audio``         AUDIO           音频输入原样透传；没接就是 ``None``。
-``video``         VIDEO           视频输入原样透传；没接就是 ``None``。
-================  ==============  ==========================================
+===================  ==============  ==========================================
+端口                   类型            说明
+===================  ==============  ==========================================
+``images``             IMAGE（批次）   所有输入图**补边对齐后拼成单一批次**
+                                     ``[N, H, W, C]``，**不缩放**（像素不变形，
+                                     只是空白补边）。下游一次收全部图。
+``audio``              AUDIO           ``audio0`` 原样透传；没接就是 ``None``。
+``video``              VIDEO           ``video0`` 原样透传；没接就是 ``None``。
+``audio1`` / ``audio2``  AUDIO         第 2/3 路音频原样透传；没接是 ``None``。
+``video1`` / ``video2``  VIDEO         第 2/3 路视频原样透传；没接是 ``None``。
+``image_count``        INT             批次里**图片**的张数（不含视频帧）。
+``video0_count``       INT             ``video0`` 贡献的帧数。
+``video1_count``       INT             ``video1`` 贡献的帧数。
+``video2_count``       INT             ``video2`` 贡献的帧数。
+===================  ==============  ==========================================
+
+批次里的布局是**固定的、可算的**::
+
+    [图片 × image_count][video0 帧 × video0_count]
+                      [video1 帧 × video1_count]
+                      [video2 帧 × video2_count]
+
+所以下游能算出每一段视频帧的下标区间，不用再拆成列表。
 
 为什么 IMAGE 用「补边合并的单一批次」而不是「列表输出」
 ------------------------------------------------------
@@ -36,14 +51,30 @@ ComfyUI 节点之间传的 IMAGE 是 torch 张量（不是 base64——base64 �
 切片）：下游节点**每张图单独执行一次**。接 LLM 时就变成"一次理解一张、
 分开输出"，而不是"一次看全部图"。用户实测后要求改为一起输出。
 
-所以现在 ``OUTPUT_IS_LIST = (False, False, False)``，``images`` 是**单个**
-批次张量：把所有输入图（含视频抽出的帧）按序拼成 ``[N, H, W, C]``。
+所以现在**所有输出口**都是 ``OUTPUT_IS_LIST = (False,) * 11``，``images`` 是
+**单个**批次张量：把所有输入图（含视频抽出的帧）按序拼成 ``[N, H, W, C]``。
 不同尺寸的图要拼进同一个批次必须对齐宽高，这里用**补边（pad）而非缩放**：
 每张图保持原始像素与比例，只在右 / 下补零边到全局最大宽高。
 这样下游 LLM / 采样器一次收到全部图，且每张图不变形。
 
 - 全空时返回 ``None``（与本包其它加载节点的空输入语义一致）。
 - 只有一路输入时原样返回该张量，不做多余复制。
+
+多路视频 / 音频
+--------------
+``video0..2`` / ``audio0..2`` 各自独立。ComfyUI 的列表输出要求值本身是
+list，而 AUDIO 是字典、VIDEO 是对象，都**没法走列表输出**——所以每个输出口
+保持单值，``video1`` / ``video2`` / ``audio1`` / ``audio2`` 各自对应一路、
+原样透传（没接就是 ``None``），**接了的东西不会被悄悄丢掉**。
+
+视频帧除了并进 ``images``，还要能分辨出哪些是视频帧。批次是一个张量，
+行内没法打标记，所以用**计数输出口**把布局暴露出去：
+``image_count`` 是图片张数（不含视频帧），``video0_count`` 等是各路
+视频贡献的帧数。任何一段的下标都能由此算出。
+
+> 计数口**刻意用 INT 而不是 INT 列表**：INT 列表就是列表输出，
+> 下游会被按项映射逐个执行——那正是 v1.0.4 刚修掉的问题。
+> 四个独立 INT 口既不触发逐项执行，又足够还原整个布局。
 
 实现风格
 --------
@@ -165,6 +196,21 @@ def _video_frames(video, max_frames: int):
     return images
 
 
+def _frame_count(frames) -> int:
+    """一段视频抽出了多少帧。
+
+    帧张量的形状是 ``[N, H, W, C]``，N 就是帧数。
+    拿不到就当 0（不 import torch，只做鸭子类型判断）。
+    """
+    shape = getattr(frames, "shape", None)
+    if not shape:
+        return 0
+    try:
+        return int(shape[0])
+    except Exception:
+        return 0
+
+
 def _merge_pad(items):
     """把多路 IMAGE 张量补边对齐后拼成单一批次 ``[N, H, W, C]``。
 
@@ -214,8 +260,12 @@ class BatchImagesEmptyHervinai:
             "optional": {
                 "image0": ("IMAGE",),
                 "image1": ("IMAGE",),
-                "video": ("VIDEO",),
-                "audio": ("AUDIO",),
+                "video0": ("VIDEO",),
+                "video1": ("VIDEO",),
+                "video2": ("VIDEO",),
+                "audio0": ("AUDIO",),
+                "audio1": ("AUDIO",),
+                "audio2": ("AUDIO",),
                 "max_frames": ("INT", {
                     "default": _DEFAULT_MAX_FRAMES,
                     "min": 0,
@@ -226,19 +276,47 @@ class BatchImagesEmptyHervinai:
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "AUDIO", "VIDEO")
-    RETURN_NAMES = ("images", "audio", "video")
-    # IMAGE 走单一批次输出：补边对齐后拼成 [N,H,W,C]，不缩放。
-    # 不用列表输出——列表会让下游按项逐个执行（LLM 一次只看一张）。
-    # AUDIO / VIDEO 是普通单值输出。
-    OUTPUT_IS_LIST = (False, False, False)
+    RETURN_TYPES = (
+        "IMAGE",   # images        单一批次
+        "AUDIO",   # audio         audio0 透传
+        "VIDEO",   # video         video0 透传
+        "AUDIO",   # audio1        audio1 透传
+        "AUDIO",   # audio2        audio2 透传
+        "VIDEO",   # video1        video1 透传
+        "VIDEO",   # video2        video2 透传
+        "INT",     # image_count   图片张数（不含视频帧）
+        "INT",     # video0_count  video0 贡献的帧数
+        "INT",     # video1_count  video1 贡献的帧数
+        "INT",     # video2_count  video2 贡献的帧数
+    )
+    RETURN_NAMES = (
+        "images",
+        "audio",
+        "video",
+        "audio1",
+        "audio2",
+        "video1",
+        "video2",
+        "image_count",
+        "video0_count",
+        "video1_count",
+        "video2_count",
+    )
+    # 全部单值输出，绝不用列表输出。
+    # images 走单一批次：补边对齐后拼成 [N,H,W,C]，不缩放。
+    # 列表输出会让下游按项逐个执行（LLM 一次只看一张）——v1.0.4 已修掉。
+    # AUDIO / VIDEO 是对象/字典，也没法走列表输出，各口保持单值。
+    # 计数口刻意是 4 个独立 INT，而不是 1 个 INT 列表——
+    # INT 列表同样是列表输出，下游会被逐项执行。
+    OUTPUT_IS_LIST = (False,) * len(RETURN_TYPES)
 
     FUNCTION = "run"
     CATEGORY = "hervinai-none"
     DESCRIPTION = (
-        "多图 / 视频 / 音频汇聚（空输入安全）。"
+        "多图 / 多视频 / 多音频汇聚（空输入安全）。"
         "所有图补边对齐后拼成单一批次输出（不缩放、不变形），下游一次收全部图；"
-        "音频与视频原样透传；全部为空时图像 / 音频 / 视频输出 None。"
+        "视频帧并入批次并用计数口区分；音频与视频各自原样透传；"
+        "全部为空时图像 / 音频 / 视频输出 None。"
     )
 
     @classmethod
@@ -247,7 +325,9 @@ class BatchImagesEmptyHervinai:
         # 什么都不校验：空输入本来就是本节点的合法状态。
         return True
 
-    def run(self, image0=None, image1=None, video=None, audio=None,
+    def run(self, image0=None, image1=None,
+            video0=None, video1=None, video2=None,
+            audio0=None, audio1=None, audio2=None,
             max_frames=_DEFAULT_MAX_FRAMES, **kwargs):
         try:
             max_frames = int(max_frames)
@@ -271,15 +351,30 @@ class BatchImagesEmptyHervinai:
                 # 原样收集：不缩放。输入本身是批次就整批并入。
                 items.append(value)
 
-        # ---- 视频：抽帧并入末尾；VIDEO 端口原样透传 ----
-        video_out = video if video is not None else None
-        if video is not None:
-            frames = _video_frames(video, max_frames)
-            if not _is_empty_image(frames):
-                items.append(frames)
+        # 图片张数：视频帧在后面，先记下这个分界点。
+        image_count = len(items)
 
-        # ---- 音频：纯透传（用户确认：视频有音轨也不自动借用）----
-        audio_out = _empty_audio(audio)
+        # ---- 视频：抽帧并入末尾；各路 VIDEO 口原样透传 ----
+        videos = (("video0", video0), ("video1", video1), ("video2", video2))
+        video_counts = []
+        for _name, video in videos:
+            if video is None:
+                video_counts.append(0)
+                continue
+            frames = _video_frames(video, max_frames)
+            if _is_empty_image(frames):
+                video_counts.append(0)
+                continue
+            items.append(frames)
+            video_counts.append(_frame_count(frames))
+
+        # ---- 音频：各路纯透传（用户确认：视频有音轨也不自动借用）----
+        audio_outs = (
+            _empty_audio(audio0),
+            _empty_audio(audio1),
+            _empty_audio(audio2),
+        )
+        video_outs = (video0, video1, video2)
 
         # ---- 图像：补边合并成单一批次；全空 → None ----
         if not items:
@@ -288,7 +383,25 @@ class BatchImagesEmptyHervinai:
             merger = IMAGE_MERGER if IMAGE_MERGER is not None else _merge_pad
             images_out = merger(items)
 
-        return (images_out, audio_out, video_out)
+        # ⚠ 返回顺序必须与 RETURN_TYPES / RETURN_NAMES **严格一致**：
+        #   0 images  1 audio(a0)  2 video(v0)  3 audio1  4 audio2
+        #   5 video1  6 video2  7 image_count
+        #   8 video0_count  9 video1_count  10 video2_count
+        #   前端按槽位下标取返回值，顺序错了会张冠李戴
+        #   （比如槽位 2 声明是 VIDEO 却返回了 AUDIO）。
+        return (
+            images_out,
+            audio_outs[0],   # audio
+            video_outs[0],   # video
+            audio_outs[1],   # audio1
+            audio_outs[2],   # audio2
+            video_outs[1],   # video1
+            video_outs[2],   # video2
+            image_count,
+            video_counts[0],
+            video_counts[1],
+            video_counts[2],
+        )
 
 
 NODE_CLASS_MAPPINGS = {
@@ -301,5 +414,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
 
 logger.info(
     "%s BatchImagesEmptyHervinai 已注册（V1，动态 imageN 输入，"
-    "IMAGE 补边合并单一批次 + AUDIO/VIDEO 透传）", LOG_TAG,
+    "3 路 VIDEO + 3 路 AUDIO，IMAGE 补边合并单一批次 + 计数口区分视频帧）",
+    LOG_TAG,
 )

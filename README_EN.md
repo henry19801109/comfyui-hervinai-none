@@ -35,9 +35,10 @@ Deleting the directory uninstalls it.
 - **Extra outputs on the video node** — `IMAGE` (decoded frames) and `AUDIO` (the sound
   track), plus a set of VHS-style frame processing parameters
 - **Multi-image aggregation node** — `BatchImagesEmptyHervinai` gathers several images /
-  a video / an audio clip into one place, with auto-growing imageN slots, images
-  **pad-merged into a single batch without resizing**, so downstream sees all images
-  at once, and the same empty-input safety
+  up to 3 videos / up to 3 audio clips into one place, with auto-growing imageN slots,
+  images **pad-merged into a single batch without resizing**, so downstream sees all
+  images at once, video frames distinguished by count outputs, and the same
+  empty-input safety
 
 ---
 
@@ -48,7 +49,7 @@ Deleting the directory uninstalls it.
 | `LoadImageHervinai` | Load Image Hervinai (empty-input safe) | `hervinai-none` | `IMAGE`, `MASK` |
 | `LoadAudioHervinai` | Load Audio Hervinai (empty-input safe) | `hervinai-none` | `AUDIO` |
 | `LoadVideoHervinai` | Load Video Hervinai (empty-input safe) | `hervinai-none` | `VIDEO`, `IMAGE`, `AUDIO` |
-| `BatchImagesEmptyHervinai` | Batch Images Empty Hervinai (empty-input safe) | `hervinai-none` | `IMAGE` (batch), `AUDIO`, `VIDEO` |
+| `BatchImagesEmptyHervinai` | Batch Images Empty Hervinai (empty-input safe) | `hervinai-none` | `IMAGE` (batch), `AUDIO`×3, `VIDEO`×3, `INT`×4 |
 
 Just type `Hervinai` in the node search box.
 
@@ -313,7 +314,7 @@ All of their values are folded into the fingerprint.
 ### Multi-image aggregation: BatchImagesEmptyHervinai
 
 The fourth node, `BatchImagesEmptyHervinai`, gathers several assets into one place —
-handy for "feed a handful of images + one video + one audio clip into the same
+handy for "feed a handful of images + a few videos + a few audio clips into the same
 downstream node".
 
 **Inputs**
@@ -321,31 +322,39 @@ downstream node".
 | Input | Type | Notes |
 |---|---|---|
 | `image0` / `image1` / `image2` … | `IMAGE` | multiple image inputs, slots **grow automatically** |
-| `video` | `VIDEO` | one video (optional) |
-| `audio` | `AUDIO` | one audio clip (optional) |
-| `max_frames` | `INT` | cap on video frame extraction, default `16`, `0` = unlimited |
+| `video0` / `video1` / `video2` | `VIDEO` | up to 3 videos (optional) |
+| `audio0` / `audio1` / `audio2` | `AUDIO` | up to 3 audio clips (optional) |
+| `max_frames` | `INT` | cap on frame extraction **per video**, default `16`, `0` = unlimited |
 
 It starts with just `image0` / `image1`. Connect the **last** imageN and the node
 appends the next free slot (image2, image3…); disconnect and the surplus trailing
 slots are reclaimed, but at least two are always kept. Dynamic slots are ordered
-**numerically** (image2 comes before image10).
+**numerically** (image2 comes before image10) and are always inserted at the **end of
+the image group** (before the video / audio slots), so the canvas stays readable.
 
 **Outputs**
 
 | Output | Type | Notes |
 |---|---|---|
-| `images` | `IMAGE` (**single batch**) | all input images pad-aligned and merged into `[N,H,W,C]`, **no resizing** |
-| `audio` | `AUDIO` | the audio input, **passed through unchanged** |
-| `video` | `VIDEO` | the video input, **passed through unchanged** |
+| `images` | `IMAGE` (**single batch**) | all images + video frames pad-aligned and merged into `[N,H,W,C]`, **no resizing** |
+| `audio` | `AUDIO` | `audio0`, **passed through unchanged** |
+| `video` | `VIDEO` | `video0`, **passed through unchanged** |
+| `audio1` / `audio2` | `AUDIO` | the 2nd / 3rd audio input, **passed through unchanged** |
+| `video1` / `video2` | `VIDEO` | the 2nd / 3rd video input, **passed through unchanged** |
+| `image_count` | `INT` | how many **images** (not video frames) are in the batch |
+| `video0_count` | `INT` | how many frames `video0` contributed |
+| `video1_count` | `INT` | how many frames `video1` contributed |
+| `video2_count` | `INT` | how many frames `video2` contributed |
 
 **Pad-merged into one batch, no resizing.** `images` is a **single batch tensor**
-`[N,H,W,C]`: all input images (including the frames extracted from the video) are
+`[N,H,W,C]`: all input images (including the frames extracted from the videos) are
 concatenated in order into one batch, so a downstream node **receives all images at
 once**. Different-sized images must share H/W to live in one batch, and this is done
 by **padding, not resizing** — each image keeps its original pixels and aspect ratio,
 with zero-padding added on the right/bottom up to the global max H/W. An input that is
 itself a batch (e.g. `[5,H,W,C]`) is merged whole, not split into frames; the frames
-extracted from the video are placed after all the imageN.
+extracted from the videos are placed after all the imageN — video0's frames first,
+then video1, then video2.
 
 > This is **different** from core's `Batch Images` node, which **resizes** images to a
 > common size before stacking them. This node only pads — no image is distorted.
@@ -353,18 +362,42 @@ extracted from the video are placed after all the imageN.
 > It also does **not** use list output: a list output (`OUTPUT_IS_LIST`) makes ComfyUI
 > **map over items** downstream, running the downstream node once per image (feeding an
 > LLM would then mean "understand one image per call"). Only a single batch lets the
-> downstream node see all images at once.
+> downstream node see all images at once. **Every output of this node is a single value.**
 
-**Audio and video are pure passthrough.** The `audio` / `video` outputs simply forward
-the corresponding input, with no processing. **When the audio input is empty the
-output is `None` — it does not borrow the video's sound track.**
+**Video frames can be told apart.** A batch is a tensor — rows can't carry a marker —
+so the layout is exposed through **count outputs**. The indices are computable:
+
+```
+[images        × image_count]
+[video0 frames × video0_count]
+[video1 frames × video1_count]
+[video2 frames × video2_count]
+```
+
+For example, with `image_count=2` and `video0_count=5`, rows 0–1 are images and
+rows 2–6 are video0's frames.
+
+> The count outputs are deliberately **four separate INTs, not one INT list** —
+> an INT list is itself a list output, so the downstream node would run once per
+> item, which is exactly the problem v1.0.4 just fixed.
+
+**Audio and video are pure passthrough.** The `audio` / `video` / `audio1` / `audio2` /
+`video1` / `video2` outputs simply forward the corresponding input, with no
+processing — **nothing you connect gets silently dropped**.
+**When an audio input is empty the output is `None` — it does not borrow the video's
+sound track.**
+
+> Why the VIDEO / AUDIO outputs are single values rather than one list: ComfyUI's
+> list output requires the value itself to be a list, but AUDIO is a dict and VIDEO is
+> an object — neither can be a list output. So each output stays single-valued, one
+> per source.
 
 **No error on empty input.** Leaving any input empty never raises:
 
 - all images empty → `images` outputs `None` (consistent with the empty-input semantics
   of this package's other loader nodes).
-- audio empty → `audio` outputs `None`.
-- video empty → `video` outputs `None`, and no frames are extracted.
+- an audio input empty → the matching audio output is `None`.
+- a video input empty → the matching video output is `None`, and no frames are extracted.
 
 **Implementation-wise** this node uses the V1 style and **does not subclass core**, so
 it sidesteps the "V3 classproperty cache" trap entirely. The dynamic image2..imageN

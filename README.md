@@ -33,8 +33,9 @@
 - **视频节点额外输出**：`IMAGE`（抽出的帧）+ `AUDIO`（音轨），
   并带一组 VHS 风格的帧处理参数
 - **多图汇聚节点**：`BatchImagesEmptyHervinai` 把多路图片 / 视频 / 音频
-  汇到一起，imageN 插槽自动增长，图片**补边合并成单一批次、不缩放**，
-  下游一次收全部图，空输入照样不出错
+  汇到一起，imageN 插槽自动增长，最多 3 路视频 + 3 路音频，
+  图片**补边合并成单一批次、不缩放**，下游一次收全部图，
+  视频帧用计数口区分，空输入照样不出错
 
 ---
 
@@ -45,7 +46,7 @@
 | `LoadImageHervinai` | Load Image Hervinai 空输入安全图像 | `hervinai-none` | `IMAGE`, `MASK` |
 | `LoadAudioHervinai` | Load Audio Hervinai 空输入安全音频 | `hervinai-none` | `AUDIO` |
 | `LoadVideoHervinai` | Load Video Hervinai 空输入安全视频 | `hervinai-none` | `VIDEO`, `IMAGE`, `AUDIO` |
-| `BatchImagesEmptyHervinai` | Batch Images Empty Hervinai 空输入安全多图汇聚 | `hervinai-none` | `IMAGE`（批次）, `AUDIO`, `VIDEO` |
+| `BatchImagesEmptyHervinai` | Batch Images Empty Hervinai 空输入安全多图汇聚 | `hervinai-none` | `IMAGE`（批次）, `AUDIO`×3, `VIDEO`×3, `INT`×4 |
 
 在节点搜索框输入 `Hervinai` 即可找到。
 
@@ -53,9 +54,10 @@
 > 和 `AUDIO`（视频的音轨），并带一组 VHS 风格的帧处理参数（帧率 / 尺寸 / 抽帧），
 > 详见下面「视频抽帧输出 IMAGE」「音轨输出 AUDIO」与「帧处理参数」三节。
 >
-> `BatchImagesEmptyHervinai` 是**多图汇聚**节点：把多路 `IMAGE`、一路 `VIDEO`、
-> 一路 `AUDIO` 汇到一起输出。图片**补边对齐后拼成单一批次**（不缩放、不变形），
-> 下游一次收全部图；imageN 输入插槽连满会自动增长。详见下面「多图汇聚节点」一节。
+> `BatchImagesEmptyHervinai` 是**多图汇聚**节点：把多路 `IMAGE`、最多 3 路 `VIDEO`、
+> 最多 3 路 `AUDIO` 汇到一起输出。图片**补边对齐后拼成单一批次**（不缩放、不变形），
+> 下游一次收全部图；视频帧用计数口区分；imageN 输入插槽连满会自动增长。
+> 详见下面「多图汇聚节点」一节。
 
 ---
 
@@ -288,51 +290,81 @@ ComfyUI/
 ### 多图汇聚节点 BatchImagesEmptyHervinai
 
 第四个节点 `BatchImagesEmptyHervinai` 把多路素材汇到一起，
-适合「把若干图片 + 一段视频 + 一段音频喂给同一个下游」的场景。
+适合「把若干图片 + 几段视频 + 几段音频喂给同一个下游」的场景。
 
 **输入**
 
 | 输入 | 类型 | 说明 |
 |---|---|---|
 | `image0` / `image1` / `image2` … | `IMAGE` | 多路图片，插槽**自动增长** |
-| `video` | `VIDEO` | 一路视频（可选） |
-| `audio` | `AUDIO` | 一路音频（可选） |
-| `max_frames` | `INT` | 视频抽帧上限，默认 `16`，`0` = 不限 |
+| `video0` / `video1` / `video2` | `VIDEO` | 最多 3 路视频（可选） |
+| `audio0` / `audio1` / `audio2` | `AUDIO` | 最多 3 路音频（可选） |
+| `max_frames` | `INT` | 每路视频的抽帧上限，默认 `16`，`0` = 不限 |
 
 起步只有 `image0` / `image1` 两个图片插槽。把**最后一个** imageN 连上，
 节点会自动追加下一个空槽（image2、image3…）；断开后尾部多余的空槽会回收，
-但至少保留两个。动态插槽按**数字序**排列（image2 在 image10 前面）。
+但至少保留两个。动态插槽按**数字序**排列（image2 在 image10 前面），
+并且总是插在**图片区末尾**（video / audio 插槽之前），界面上一目了然。
 
 **输出**
 
 | 输出 | 类型 | 说明 |
 |---|---|---|
-| `images` | `IMAGE`（**单一批次**） | 所有输入图补边对齐后拼成 `[N,H,W,C]`，**不缩放** |
-| `audio` | `AUDIO` | 音频输入**原样透传** |
-| `video` | `VIDEO` | 视频输入**原样透传** |
+| `images` | `IMAGE`（**单一批次**） | 所有图片 + 视频帧补边对齐后拼成 `[N,H,W,C]`，**不缩放** |
+| `audio` | `AUDIO` | `audio0` **原样透传** |
+| `video` | `VIDEO` | `video0` **原样透传** |
+| `audio1` / `audio2` | `AUDIO` | 第 2/3 路音频**原样透传** |
+| `video1` / `video2` | `VIDEO` | 第 2/3 路视频**原样透传** |
+| `image_count` | `INT` | 批次里**图片**的张数（不含视频帧） |
+| `video0_count` | `INT` | `video0` 贡献了多少帧 |
+| `video1_count` | `INT` | `video1` 贡献了多少帧 |
+| `video2_count` | `INT` | `video2` 贡献了多少帧 |
 
 **补边合并、不缩放。** `images` 是**单个批次张量** `[N,H,W,C]`：
 所有输入图（含视频抽出的帧）按序拼进同一个批次，下游节点**一次收全部图**。
 不同尺寸的图要拼进一个批次必须对齐宽高，这里用**补边（pad）而非缩放**——
 每张图保持原始像素与比例，只在右 / 下补零边到全局最大宽高。
 输入本身是批次（比如 `[5,H,W,C]`）就整批并入，不拆帧；
-视频抽出的帧序列排在所有 imageN 之后。
+视频抽出的帧序列排在所有 imageN 之后，video0 的帧在前、video1 次之、video2 最后。
 
 > 这与核心的 `Batch Images` 节点**不同**——那个会把图片**缩放**到同一尺寸再
 > 拼批次。本节点只补边、不缩放，每张图不变形。
 >
 > 也**不用列表输出**：列表输出（`OUTPUT_IS_LIST`）会让 ComfyUI 对下游做
 > 「按项映射」，下游每张图单独执行一次（接 LLM 就变成一次理解一张）。
-> 单一批次才能让下游一次看到全部图。
+> 单一批次才能让下游一次看到全部图。**本节点所有输出口都是单值输出。**
 
-**音频、视频纯透传。** `audio` / `video` 输出就是把对应的输入原样传出去，
-不做任何处理。**音频输入为空时输出 `None`，不会自动去借用视频的音轨。**
+**视频帧能分辨出来。** 批次是一个张量，行内没法打标记，所以布局靠
+**计数口**暴露出来。下标是可算的：
+
+```
+[图片 × image_count]
+[video0 帧 × video0_count]
+[video1 帧 × video1_count]
+[video2 帧 × video2_count]
+```
+
+比如 `image_count=2`、`video0_count=5`，那批次里第 0~1 张是图片、
+第 2~6 张是 video0 的帧。
+
+> 计数口**刻意是 4 个独立的 INT，而不是 1 个 INT 列表**——
+> INT 列表本身就是列表输出，下游照样会被逐项执行，
+> 那正是这个节点 v1.0.4 刚修掉的问题。
+
+**音频、视频纯透传。** `audio` / `video` / `audio1` / `audio2` / `video1` /
+`video2` 就是把对应的输入原样传出去，不做任何处理，
+**接了的东西不会被悄悄丢掉**。
+**音频输入为空时输出 `None`，不会自动去借用视频的音轨。**
+
+> 为什么 VIDEO / AUDIO 口是单值而不是一个列表：
+> ComfyUI 的列表输出要求值本身是 list，而 AUDIO 是字典、VIDEO 是对象，
+> 都**没法走列表输出**——所以每个输出口保持单值，各对应一路。
 
 **空输入不出错。** 任何一路输入空着都不会报错：
 
 - 图片全空 → `images` 输出 `None`（与本包其它加载节点的空输入语义一致）。
-- 音频空 → `audio` 输出 `None`。
-- 视频空 → `video` 输出 `None`，也不抽帧。
+- 音频空 → 对应的音频口输出 `None`。
+- 视频空 → 对应的视频口输出 `None`，也不抽帧。
 
 **实现上**这个节点用 V1 写法、**不继承核心类**，所以完全绕开了
 前面「V3 classproperty 缓存」那个坑。动态的 image2..imageN 输入
