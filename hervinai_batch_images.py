@@ -1,0 +1,253 @@
+"""
+BatchImagesEmptyHervinai —— 空输入安全的多图 / 视频 / 音频汇聚节点
+=================================================================
+
+本文件是**独立新增**的第四个节点，不改动、不继承、不覆盖前三个节点
+（LoadImageHervinai / LoadAudioHervinai / LoadVideoHervinai）的任何代码。
+
+功能
+----
+- 多图输入：``image0`` / ``image1`` 起步，前端在最后一个插槽被连上时
+  自动新增 ``image2`` / ``image3`` / … / ``imageN``（见 web/hervinai_none.js
+  里的 ``hervinai-none.batch-dynamic-inputs`` 扩展）。
+- 视频输入：``video``（VIDEO 类型），抽出的帧并入图像列表。
+- 音频输入：``audio``（AUDIO 类型），纯透传。
+- 全部输入都可以是空的，节点不报错。
+
+输出
+----
+================  ==============  ==========================================
+端口              类型            说明
+================  ==============  ==========================================
+``images``        IMAGE（列表）   每张图**独立一项**，保留原始尺寸，
+                                  **不合并、不缩放**。
+``audio``         AUDIO           音频输入原样透传；没接就是 ``None``。
+``video``         VIDEO           视频输入原样透传；没接就是 ``None``。
+================  ==============  ==========================================
+
+为什么 IMAGE 用「列表输出」而不是「批次合并」
+--------------------------------------------
+ComfyUI 节点之间传的 IMAGE 是 torch 张量（不是 base64——base64 只出现在
+保存 / 预览传输那一步）。把多张图叠成一个批次张量 ``[N, H, W, C]`` 要求
+宽高一致，就得缩放对齐。用户明确不要合并处理，所以这里用
+``OUTPUT_IS_LIST = (True, False, False)``：
+
+- 每张输入图（本身可能就是个批次）作为列表里的**一项**，原样保留；
+- 下游节点会**按项逐个执行**（ComfyUI 的列表映射机制），
+  不同尺寸的图各走各的，互不干扰；
+- 全空时返回 ``[]``。核心 ``execution.py`` 的 ``merge_result_data``
+  对列表输出做的是 ``value.extend(result[i])``——返回 ``None`` 会直接
+  ``TypeError``，**必须返回列表**。而下游拿到空列表会被静默跳过
+  （不执行、不报错），这正好符合本包「空输入不出错」的语义。
+
+实现风格
+--------
+用 V1 写法（``INPUT_TYPES`` + 实例方法），**不继承核心类**：
+
+- 动态输入 ``image2..imageN`` 不在 ``INPUT_TYPES`` 里声明也没关系——
+  核心 ``get_input_data`` 对**已连线**的输入即使查不到声明也会从上游
+  缓存取值（``is_link(input_data) and not input_info`` 分支），
+  所以用 ``**kwargs`` 就能收到。
+- 不继承核心 V3 类就完全绕开了 classproperty 缓存继承陷阱
+  （见 topics/03，症状是 ``list index out of range``）。
+"""
+
+import logging
+import re
+
+logger = logging.getLogger("hervinai-none")
+LOG_TAG = "[hervinai-none]"
+
+# 动态图像输入的名字规则：image0 / image1 / image2 / …
+_IMAGE_INPUT_RE = re.compile(r"^image(\d+)$")
+
+# 视频抽帧的默认上限（内存保护阀，与 LoadVideoHervinai 一致）。
+# 一帧 1080p RGB float32 ≈ 24MB，全部解码很容易爆内存。
+_DEFAULT_MAX_FRAMES = 16
+
+# 测试注入口：离线测试可以往这里塞一个抽帧函数。
+# 生产环境保持 None，走下面的 _video_frames() 正常路径。
+VIDEO_EXTRACTOR = None
+
+
+def _is_empty_image(value) -> bool:
+    """IMAGE 张量是否视为空。
+
+    None 是空；核心抽不出帧时给的是 ``torch.zeros(0, 0, 0, 3)``
+    这样的 0 帧张量，也算空（与 LoadVideoHervinai 的处理一致）。
+    不 import torch——只做鸭子类型判断，离线测试不需要真 torch。
+    """
+    if value is None:
+        return True
+    shape = getattr(value, "shape", None)
+    if shape is None:
+        # 不是张量（异常情况）：不当空处理，交给下游报错，
+        # 这里不吞真实数据。
+        return False
+    try:
+        return len(shape) == 0 or shape[0] == 0
+    except Exception:
+        return False
+
+
+def _empty_audio(audio):
+    """音频透传前的最小检查：None / 空 waveform 一律归一成 None。"""
+    if audio is None:
+        return None
+    if isinstance(audio, dict) and audio.get("waveform") is None:
+        return None
+    return audio
+
+
+def _video_frames(video, max_frames: int):
+    """从 VIDEO 对象抽帧。优先复用 LoadVideoHervinai 的抽帧流水线。
+
+    复用 ``_extract_video_components``（跳过开头 → 帧率 → 隔帧取 →
+    帧数封顶，解码窗口按需裁剪）而不是自己重写——那条流水线已经过
+    75 项离线测试 + 用户实机验证。
+
+    导入放在函数里（惰性）：
+    - 避免模块顶层 import 把整个包绑在一起——本文件加载失败不该
+      影响前三个节点，反之亦然（降级哲学，见 topics/01）。
+    - 离线测试没有 ComfyUI 运行时，顶层 import 会炸。
+
+    万一复用不了（极端裁剪版安装），退回到核心 ``get_components()``
+    直抽 + 截断。退化路径会解码更多帧，但功能不丢。
+    """
+    if video is None:
+        return None
+
+    extractor = VIDEO_EXTRACTOR
+    if extractor is None:
+        try:
+            from .hervinai_none_nodes import _extract_video_components
+            extractor = _extract_video_components
+        except Exception:
+            extractor = None
+
+    if extractor is not None:
+        try:
+            images, _audio = extractor(video, max_frames)
+            return images
+        except Exception as exc:
+            logger.warning(
+                "%s BatchImagesEmptyHervinai 复用抽帧流水线失败，"
+                "退回核心 get_components：%s", LOG_TAG, exc,
+            )
+
+    # 退化路径：核心一次解码，手动截断。
+    try:
+        components = video.get_components()
+        images = getattr(components, "images", None)
+    except Exception as exc:
+        logger.warning(
+            "%s BatchImagesEmptyHervinai 视频抽帧失败，按空处理：%s",
+            LOG_TAG, exc,
+        )
+        return None
+
+    if images is None:
+        return None
+    if max_frames and max_frames > 0:
+        try:
+            images = images[:max_frames]
+        except Exception:
+            pass
+    return images
+
+
+class BatchImagesEmptyHervinai:
+    """多图 / 视频 / 音频汇聚，全部输入可空，不报错。"""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        # 全部 optional：一个刚拖上画布、什么都没连的节点也是合法的。
+        # image2..imageN 由前端动态添加，后端用 **kwargs 接收。
+        return {
+            "required": {},
+            "optional": {
+                "image0": ("IMAGE",),
+                "image1": ("IMAGE",),
+                "video": ("VIDEO",),
+                "audio": ("AUDIO",),
+                "max_frames": ("INT", {
+                    "default": _DEFAULT_MAX_FRAMES,
+                    "min": 0,
+                    "max": 16384,
+                    "step": 1,
+                    "display": "number",
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "AUDIO", "VIDEO")
+    RETURN_NAMES = ("images", "audio", "video")
+    # IMAGE 走列表输出：每张图独立一项，不合并、不缩放。
+    # AUDIO / VIDEO 是普通单值输出。
+    OUTPUT_IS_LIST = (True, False, False)
+
+    FUNCTION = "run"
+    CATEGORY = "hervinai-none"
+    DESCRIPTION = (
+        "多图 / 视频 / 音频汇聚（空输入安全）。"
+        "每张图保留原始尺寸、独立一项输出（列表），不合并缩放；"
+        "音频与视频原样透传；全部为空时图像输出空列表、音视频输出 None。"
+    )
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, **kwargs):
+        # 接受任意动态输入（image2..imageN 不在 INPUT_TYPES 里）。
+        # 什么都不校验：空输入本来就是本节点的合法状态。
+        return True
+
+    def run(self, image0=None, image1=None, video=None, audio=None,
+            max_frames=_DEFAULT_MAX_FRAMES, **kwargs):
+        try:
+            max_frames = int(max_frames)
+        except Exception:
+            max_frames = _DEFAULT_MAX_FRAMES
+        if max_frames < 0:
+            max_frames = 0
+
+        # ---- 收集图像：image0 → image1 → image2..N（按数字序）----
+        images = []
+        declared = (("image0", image0), ("image1", image1))
+        dynamic = []
+        for key, value in kwargs.items():
+            match = _IMAGE_INPUT_RE.match(str(key))
+            if match:
+                dynamic.append((int(match.group(1)), value))
+        dynamic.sort(key=lambda item: item[0])
+
+        for _name, value in list(declared) + [(f"image{n}", v) for n, v in dynamic]:
+            if not _is_empty_image(value):
+                # 原样保留：不缩放、不合并。输入本身是批次就整批作为一项。
+                images.append(value)
+
+        # ---- 视频：抽帧并入列表末尾；VIDEO 端口原样透传 ----
+        video_out = video if video is not None else None
+        if video is not None:
+            frames = _video_frames(video, max_frames)
+            if not _is_empty_image(frames):
+                images.append(frames)
+
+        # ---- 音频：纯透传（用户确认：视频有音轨也不自动借用）----
+        audio_out = _empty_audio(audio)
+
+        # 列表输出必须是 list（核心 merge_result_data 会 extend 它），
+        # 空就是 []，绝不能是 None。
+        return (images, audio_out, video_out)
+
+
+NODE_CLASS_MAPPINGS = {
+    "BatchImagesEmptyHervinai": BatchImagesEmptyHervinai,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "BatchImagesEmptyHervinai": "Batch Images Empty Hervinai 空输入安全多图汇聚",
+}
+
+logger.info(
+    "%s BatchImagesEmptyHervinai 已注册（V1，动态 imageN 输入，"
+    "IMAGE 列表输出 + AUDIO/VIDEO 透传）", LOG_TAG,
+)

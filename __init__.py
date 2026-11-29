@@ -11,6 +11,25 @@ import os
 
 from .hervinai_none_nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
 
+# 第四个节点：BatchImagesEmptyHervinai（独立文件，不改前三个节点）。
+# 包在 try/except 里：它加载失败只少这一个节点，前三个照常工作
+# （降级哲学，见 topics/01）。
+try:
+    from .hervinai_batch_images import (
+        NODE_CLASS_MAPPINGS as _BATCH_CLASS_MAPPINGS,
+        NODE_DISPLAY_NAME_MAPPINGS as _BATCH_DISPLAY_MAPPINGS,
+    )
+    NODE_CLASS_MAPPINGS = {**NODE_CLASS_MAPPINGS, **_BATCH_CLASS_MAPPINGS}
+    NODE_DISPLAY_NAME_MAPPINGS = {
+        **NODE_DISPLAY_NAME_MAPPINGS, **_BATCH_DISPLAY_MAPPINGS,
+    }
+except Exception as _batch_exc:  # pragma: no cover
+    import logging
+    logging.getLogger("hervinai-none").warning(
+        "[hervinai-none] BatchImagesEmptyHervinai 加载失败，"
+        "前三个节点不受影响：%s", _batch_exc,
+    )
+
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
 
 # 便于在 ComfyUI 的自定义节点列表 / 日志里识别本包

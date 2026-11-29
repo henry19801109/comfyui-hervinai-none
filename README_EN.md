@@ -9,7 +9,7 @@ When the file dropdown has no file chosen, the node no longer raises an error �
 workflows: a branch with no asset simply goes dead, without tearing down the whole pipeline.
 
 **Core nodes are left completely untouched.** This package does not override or modify
-`LoadImage` / `LoadAudio` / `LoadVideo`; it only adds three new standalone nodes.
+`LoadImage` / `LoadAudio` / `LoadVideo`; it only adds four new standalone nodes.
 Deleting the directory uninstalls it.
 
 ![The three nodes on the canvas, with every file dropdown defaulting to an empty none](docs/nodes-empty-by-default.png)
@@ -28,12 +28,15 @@ Deleting the directory uninstalls it.
 
 - **No error on empty input** — outputs `None` instead of raising and killing the pipeline
 - **Empty by default** — dropping the node on the canvas does not auto-fill the first file
-- **Core nodes untouched** — only adds the three `*Hervinai` nodes; core `LoadImage` /
+- **Core nodes untouched** — only adds the four `*Hervinai` nodes; core `LoadImage` /
   `LoadAudio` / `LoadVideo` behave exactly as before
 - **Previews preserved** — image, video and audio previews all still work
 - **Zero new dependencies** — uses only numpy / torch / Pillow / av, all already in core
 - **Extra outputs on the video node** — `IMAGE` (decoded frames) and `AUDIO` (the sound
   track), plus a set of VHS-style frame processing parameters
+- **Multi-image aggregation node** — `BatchImagesEmptyHervinai` gathers several images /
+  a video / an audio clip into one place, with auto-growing imageN slots, **no merging
+  and no resizing** of images, and the same empty-input safety
 
 ---
 
@@ -44,6 +47,7 @@ Deleting the directory uninstalls it.
 | `LoadImageHervinai` | Load Image Hervinai (empty-input safe) | `hervinai-none` | `IMAGE`, `MASK` |
 | `LoadAudioHervinai` | Load Audio Hervinai (empty-input safe) | `hervinai-none` | `AUDIO` |
 | `LoadVideoHervinai` | Load Video Hervinai (empty-input safe) | `hervinai-none` | `VIDEO`, `IMAGE`, `AUDIO` |
+| `BatchImagesEmptyHervinai` | Batch Images Empty Hervinai (empty-input safe) | `hervinai-none` | `IMAGE` (list), `AUDIO`, `VIDEO` |
 
 Just type `Hervinai` in the node search box.
 
@@ -51,6 +55,12 @@ Just type `Hervinai` in the node search box.
 > `AUDIO` (the video's sound track), and carries a set of VHS-style frame parameters
 > (frame rate / size / frame selection). See the "Video frames as IMAGE output",
 > "Audio track as AUDIO output" and "Frame processing parameters" sections below.
+>
+> `BatchImagesEmptyHervinai` is a **multi-image aggregation** node: it gathers several
+> `IMAGE` inputs, one `VIDEO` and one `AUDIO` into a single set of outputs. Images use
+> a **list output** (each image is its own item, no merging, no resizing), and the
+> imageN input slots grow automatically as you fill them. See the "Multi-image
+> aggregation" section below.
 
 ---
 
@@ -79,6 +89,7 @@ ComfyUI/
     └── comfyui-hervinai-none/
         ├── __init__.py
         ├── hervinai_none_nodes.py
+        ├── hervinai_batch_images.py
         ├── requirements.txt
         ├── web/
         │   └── hervinai_none.js
@@ -297,6 +308,64 @@ is far too expensive.
 
 **Changing any of these parameters re-runs the node.**
 All of their values are folded into the fingerprint.
+
+### Multi-image aggregation: BatchImagesEmptyHervinai
+
+The fourth node, `BatchImagesEmptyHervinai`, gathers several assets into one place —
+handy for "feed a handful of images + one video + one audio clip into the same
+downstream node".
+
+**Inputs**
+
+| Input | Type | Notes |
+|---|---|---|
+| `image0` / `image1` / `image2` … | `IMAGE` | multiple image inputs, slots **grow automatically** |
+| `video` | `VIDEO` | one video (optional) |
+| `audio` | `AUDIO` | one audio clip (optional) |
+| `max_frames` | `INT` | cap on video frame extraction, default `16`, `0` = unlimited |
+
+It starts with just `image0` / `image1`. Connect the **last** imageN and the node
+appends the next free slot (image2, image3…); disconnect and the surplus trailing
+slots are reclaimed, but at least two are always kept. Dynamic slots are ordered
+**numerically** (image2 comes before image10).
+
+**Outputs**
+
+| Output | Type | Notes |
+|---|---|---|
+| `images` | `IMAGE` (**list**) | each input image is its own item, **no merging, no resizing** |
+| `audio` | `AUDIO` | the audio input, **passed through unchanged** |
+| `video` | `VIDEO` | the video input, **passed through unchanged** |
+
+**No merging, no resizing.** `images` uses ComfyUI's **list output**
+(`OUTPUT_IS_LIST`): every input source is a separate item in the list, keeping its
+own original size. An input that is itself a batch (e.g. `[5,H,W,C]`) stays whole as
+one item, not split into frames; the frames extracted from the video form one item,
+placed after all the imageN. Images of different sizes can coexist — nothing is
+forced to a common resolution.
+
+> This is **different** from core's `Batch Images` node, which resizes images to a
+> common size and stacks them into one batch. This node deliberately does not merge;
+> it keeps each image as-is.
+
+**Audio and video are pure passthrough.** The `audio` / `video` outputs simply forward
+the corresponding input, with no processing. **When the audio input is empty the
+output is `None` — it does not borrow the video's sound track.**
+
+**No error on empty input.** Leaving any input empty never raises:
+
+- all images empty → `images` outputs an **empty list** `[]`. A downstream node that
+  receives an empty list is **silently skipped** by ComfyUI (not executed, no error),
+  so the whole branch quietly does nothing — safer than outputting `None` (which would
+  blow up downstream with a type error).
+- audio empty → `audio` outputs `None`.
+- video empty → `video` outputs `None`, and no frames are extracted.
+
+**Implementation-wise** this node uses the V1 style and **does not subclass core**, so
+it sidesteps the "V3 classproperty cache" trap entirely. The dynamic image2..imageN
+inputs don't need to be declared one by one on the backend — for an input that is
+**wired up**, ComfyUI fetches the value from upstream and passes it through even if the
+node never declared it, so the backend just collects them with `**kwargs`.
 
 ### About downstream nodes
 
@@ -665,8 +734,9 @@ which reads as "frontend patch loaded: LoadVideoHervinai".
 | File | Purpose |
 |---|---|
 | `__init__.py` | Package entry point; exports `NODE_CLASS_MAPPINGS` / `NODE_DISPLAY_NAME_MAPPINGS` and registers the frontend directory via `WEB_DIRECTORY` |
-| `hervinai_none_nodes.py` | Backend node implementation (the V1 / V3 dual path) |
-| `web/hervinai_none.js` | Frontend patch: empty default value + audio player |
+| `hervinai_none_nodes.py` | Backend node implementation (the first three loaders, V1 / V3 dual path) |
+| `hervinai_batch_images.py` | The fourth node `BatchImagesEmptyHervinai` (multi-image aggregation, V1, standalone file) |
+| `web/hervinai_none.js` | Frontend patch: empty default value + audio player + auto-growing image slots |
 | `requirements.txt` | No extra dependencies, intentionally empty |
 | `README.md` | The Chinese documentation |
 | `README_EN.md` | This document |

@@ -790,10 +790,9 @@ function addAudioControls(node) {
         // LoadAudio / LoadImage / LoadVideo 的写死映射），改名后的节点
         // 匹配不上，反而会出问题。
         //
-        // 思路参考了社区节点包 WhatDreamsCost-ComfyUI 的 LoadAudioUI：
-        // 它也没有设这个值，播放器完全是自己 addDOMWidget 建的 DOM 控件，
+        // 参考实现 WhatDreamsCost-ComfyUI 的 LoadAudioUI 也没有设这个值：
+        // 它的播放器完全是自己 addDOMWidget 建的 DOM 控件，
         // 不依赖前端的预览通道。
-        // （本包不依赖那个项目，只是做法上得到了启发。）
     } catch (err) {
         console.warn("[hervinai-none] 添加音频控件失败：", err);
     }
@@ -865,5 +864,127 @@ app.registerExtension({
         };
 
         console.log("[hervinai-none] 前端补丁已加载：", nodeData?.name);
+    },
+});
+
+// ===========================================================================
+// 第二个扩展：BatchImagesEmptyHervinai 的动态 imageN 插槽
+// ===========================================================================
+//
+// 与上面的扩展完全独立（上面的代码一行没动）。
+//
+// 规则：
+//   - 节点起步有 image0 / image1 两个图像插槽（后端 INPUT_TYPES 声明的）；
+//   - 最后一个 imageN 被连上 → 自动追加 image(N+1)；
+//   - 断开连线后，尾部若有多余的未连接插槽就收掉（至少保留两个）；
+//   - 加载已有工作流时，litegraph 会先还原序列化的 inputs
+//     （动态加的插槽也在里面），onConfigure 里再保证尾部有空槽。
+//
+// 后端配套：image2..imageN 不在 INPUT_TYPES 里声明，核心
+// get_input_data 对已连线的输入照样从上游缓存取值，**kwargs 接收。
+const BATCH_NODE_CLASS = "BatchImagesEmptyHervinai";
+const IMAGE_INPUT_RE = /^image(\d+)$/;
+const MIN_IMAGE_INPUTS = 2;
+
+function batchImageInputs(node) {
+    return (node.inputs || []).filter((i) => IMAGE_INPUT_RE.test(String(i?.name || "")));
+}
+
+// 保证「最后一个 imageN 已连接时，后面还有一个空槽」。
+function ensureTrailingImageInput(node) {
+    const imgs = batchImageInputs(node);
+    if (imgs.length === 0) {
+        // 兜底：定义里没带上插槽（理论上不会发生）
+        node.addInput("image0", "IMAGE");
+        node.addInput("image1", "IMAGE");
+        return;
+    }
+    const last = imgs[imgs.length - 1];
+    if (last.link !== null && last.link !== undefined) {
+        let maxN = -1;
+        for (const i of imgs) {
+            const n = parseInt(String(i.name).slice(5), 10);
+            if (!Number.isNaN(n) && n > maxN) maxN = n;
+        }
+        node.addInput("image" + (maxN + 1), "IMAGE");
+    }
+}
+
+// 断开后收掉尾部多余的空槽：最后两个都未连接时删最后一个，
+// 但至少保留 MIN_IMAGE_INPUTS 个（image0 / image1 与后端声明一致）。
+function pruneTrailingImageInputs(node) {
+    let imgs = batchImageInputs(node);
+    while (imgs.length > MIN_IMAGE_INPUTS) {
+        const last = imgs[imgs.length - 1];
+        const prev = imgs[imgs.length - 2];
+        const lastFree = last.link === null || last.link === undefined;
+        const prevFree = prev.link === null || prev.link === undefined;
+        if (lastFree && prevFree) {
+            const idx = (node.inputs || []).lastIndexOf(last);
+            if (idx < 0) break;
+            node.removeInput(idx);
+            imgs = batchImageInputs(node);
+        } else {
+            break;
+        }
+    }
+}
+
+app.registerExtension({
+    name: "hervinai-none.batch-dynamic-inputs",
+
+    async beforeRegisterNodeDef(nodeType, nodeData) {
+        if (String(nodeData?.name || "") !== BATCH_NODE_CLASS) return;
+
+        const proto = nodeType.prototype;
+
+        const onNodeCreated = proto.onNodeCreated;
+        proto.onNodeCreated = function () {
+            const result = onNodeCreated?.apply(this, arguments);
+            try {
+                ensureTrailingImageInput(this);
+            } catch (err) {
+                console.warn("[hervinai-none] 初始化 image 插槽失败：", err);
+            }
+            return result;
+        };
+
+        const onConnectionsChange = proto.onConnectionsChange;
+        proto.onConnectionsChange = function (type, slot, connected, linkInfo, inputInfo) {
+            const result = onConnectionsChange?.apply(this, arguments);
+            try {
+                // LiteGraph.INPUT === 1（只关心输入侧）
+                if (type === 1) {
+                    const name = String(
+                        inputInfo?.name ?? this.inputs?.[slot]?.name ?? ""
+                    );
+                    if (IMAGE_INPUT_RE.test(name)) {
+                        if (connected) {
+                            ensureTrailingImageInput(this);
+                        } else {
+                            pruneTrailingImageInputs(this);
+                        }
+                    }
+                }
+            } catch (err) {
+                console.warn("[hervinai-none] 调整 image 插槽失败：", err);
+            }
+            return result;
+        };
+
+        const onConfigure = proto.onConfigure;
+        proto.onConfigure = function (info) {
+            const result = onConfigure?.apply(this, arguments);
+            try {
+                // litegraph 的 configure() 先还原 inputs 再调这里，
+                // 所以动态插槽已经回来了，只需保证尾部还有空槽。
+                ensureTrailingImageInput(this);
+            } catch (err) {
+                console.warn("[hervinai-none] 恢复 image 插槽失败：", err);
+            }
+            return result;
+        };
+
+        console.log("[hervinai-none] 动态 imageN 插槽已加载：", nodeData?.name);
     },
 });

@@ -9,7 +9,7 @@
 而不会中断整条流水线。
 
 **核心节点完全不受影响**——本包不覆盖、不修改 `LoadImage` / `LoadAudio` /
-`LoadVideo`，只是新增了三个独立节点。删掉本目录就等于卸载。
+`LoadVideo`，只是新增了四个独立节点。删掉本目录就等于卸载。
 
 ![三个节点拖到画布上，文件下拉框默认都是空的 none](docs/nodes-empty-by-default.png)
 
@@ -26,12 +26,14 @@
 
 - **空输入不报错**：不选文件时输出 `None`，而不是抛异常中断整条流水线
 - **默认就是空**：节点拖到画布上不会自动填入第一个文件
-- **不碰核心节点**：只新增 `*Hervinai` 三个节点，核心的 `LoadImage` /
+- **不碰核心节点**：只新增 `*Hervinai` 四个节点，核心的 `LoadImage` /
   `LoadAudio` / `LoadVideo` 行为完全不变
 - **预览不丢**：图片、视频、音频三种预览都保留
 - **零新依赖**：只用 ComfyUI 核心已有的 numpy / torch / Pillow / av
 - **视频节点额外输出**：`IMAGE`（抽出的帧）+ `AUDIO`（音轨），
   并带一组 VHS 风格的帧处理参数
+- **多图汇聚节点**：`BatchImagesEmptyHervinai` 把多路图片 / 视频 / 音频
+  汇到一起，imageN 插槽自动增长，图片**不合并、不缩放**，空输入照样不出错
 
 ---
 
@@ -42,12 +44,17 @@
 | `LoadImageHervinai` | Load Image Hervinai 空输入安全图像 | `hervinai-none` | `IMAGE`, `MASK` |
 | `LoadAudioHervinai` | Load Audio Hervinai 空输入安全音频 | `hervinai-none` | `AUDIO` |
 | `LoadVideoHervinai` | Load Video Hervinai 空输入安全视频 | `hervinai-none` | `VIDEO`, `IMAGE`, `AUDIO` |
+| `BatchImagesEmptyHervinai` | Batch Images Empty Hervinai 空输入安全多图汇聚 | `hervinai-none` | `IMAGE`（列表）, `AUDIO`, `VIDEO` |
 
 在节点搜索框输入 `Hervinai` 即可找到。
 
 > `LoadVideoHervinai` 除了 `VIDEO`，还额外输出 `IMAGE`（视频抽出的帧）
 > 和 `AUDIO`（视频的音轨），并带一组 VHS 风格的帧处理参数（帧率 / 尺寸 / 抽帧），
 > 详见下面「视频抽帧输出 IMAGE」「音轨输出 AUDIO」与「帧处理参数」三节。
+>
+> `BatchImagesEmptyHervinai` 是**多图汇聚**节点：把多路 `IMAGE`、一路 `VIDEO`、
+> 一路 `AUDIO` 汇到一起输出。图片走**列表输出**（每张图独立一项，不合并、不缩放），
+> imageN 输入插槽连满会自动增长。详见下面「多图汇聚节点」一节。
 
 ---
 
@@ -75,6 +82,7 @@ ComfyUI/
     └── comfyui-hervinai-none/
         ├── __init__.py
         ├── hervinai_none_nodes.py
+        ├── hervinai_batch_images.py
         ├── requirements.txt
         ├── web/
         │   └── hervinai_none.js
@@ -275,6 +283,57 @@ ComfyUI/
 
 **改任何一个参数都会重新执行。**
 这些参数的值都并进了指纹。
+
+### 多图汇聚节点 BatchImagesEmptyHervinai
+
+第四个节点 `BatchImagesEmptyHervinai` 把多路素材汇到一起，
+适合「把若干图片 + 一段视频 + 一段音频喂给同一个下游」的场景。
+
+**输入**
+
+| 输入 | 类型 | 说明 |
+|---|---|---|
+| `image0` / `image1` / `image2` … | `IMAGE` | 多路图片，插槽**自动增长** |
+| `video` | `VIDEO` | 一路视频（可选） |
+| `audio` | `AUDIO` | 一路音频（可选） |
+| `max_frames` | `INT` | 视频抽帧上限，默认 `16`，`0` = 不限 |
+
+起步只有 `image0` / `image1` 两个图片插槽。把**最后一个** imageN 连上，
+节点会自动追加下一个空槽（image2、image3…）；断开后尾部多余的空槽会回收，
+但至少保留两个。动态插槽按**数字序**排列（image2 在 image10 前面）。
+
+**输出**
+
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `images` | `IMAGE`（**列表**） | 每路输入图片独立一项，**不合并、不缩放** |
+| `audio` | `AUDIO` | 音频输入**原样透传** |
+| `video` | `VIDEO` | 视频输入**原样透传** |
+
+**图片不合并、不缩放。** `images` 走的是 ComfyUI 的**列表输出**
+（`OUTPUT_IS_LIST`）：每个输入源是列表里独立的一项，保留各自的原始尺寸。
+输入本身是批次（比如 `[5,H,W,C]`）就整批作为一项，不拆帧；
+视频抽出的帧序列整体作为一项，排在所有 imageN 之后。
+这样不同尺寸的图片可以共存，不会被强制对齐到同一分辨率。
+
+> 这与核心的 `Batch Images` 节点**不同**——那个会把图片缩放到同一尺寸再
+> 拼成一个批次。本节点刻意不做合并，保留每张图的原始样子。
+
+**音频、视频纯透传。** `audio` / `video` 输出就是把对应的输入原样传出去，
+不做任何处理。**音频输入为空时输出 `None`，不会自动去借用视频的音轨。**
+
+**空输入不出错。** 任何一路输入空着都不会报错：
+
+- 图片全空 → `images` 输出**空列表** `[]`。下游接到空列表会被 ComfyUI
+  **静默跳过**（不执行、不报错），整条支路安静地不跑——这比输出 `None`
+  更安全（`None` 流到下游会炸出类型错误）。
+- 音频空 → `audio` 输出 `None`。
+- 视频空 → `video` 输出 `None`，也不抽帧。
+
+**实现上**这个节点用 V1 写法、**不继承核心类**，所以完全绕开了
+前面「V3 classproperty 缓存」那个坑。动态的 image2..imageN 输入
+不需要在后端逐个声明——ComfyUI 对**已连线**的输入，即使节点没声明，
+也照样从上游取值透传，后端用 `**kwargs` 接收即可。
 
 ### 关于下游
 
@@ -612,8 +671,9 @@ if (!isImageUploadInput(n)) throw Error('Image upload widget requires imageInput
 | 文件 | 作用 |
 |---|---|
 | `__init__.py` | 包入口，导出 `NODE_CLASS_MAPPINGS` / `NODE_DISPLAY_NAME_MAPPINGS`，并通过 `WEB_DIRECTORY` 注册前端目录 |
-| `hervinai_none_nodes.py` | 后端节点实现（V1 / V3 双路径） |
-| `web/hervinai_none.js` | 前端补丁：默认空值 + 音频播放器补齐 |
+| `hervinai_none_nodes.py` | 后端节点实现（前三个加载节点，V1 / V3 双路径） |
+| `hervinai_batch_images.py` | 第四个节点 `BatchImagesEmptyHervinai`（多图汇聚，V1，独立文件） |
+| `web/hervinai_none.js` | 前端补丁：默认空值 + 音频播放器补齐 + 多图插槽自动增长 |
 | `requirements.txt` | 无额外依赖，留空 |
 | `README.md` | 本文档（中文） |
 | `README_EN.md` | 英文文档 |
