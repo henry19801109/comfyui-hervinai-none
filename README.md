@@ -33,7 +33,8 @@
 - **视频节点额外输出**：`IMAGE`（抽出的帧）+ `AUDIO`（音轨），
   并带一组 VHS 风格的帧处理参数
 - **多图汇聚节点**：`BatchImagesEmptyHervinai` 把多路图片 / 视频 / 音频
-  汇到一起，imageN 插槽自动增长，图片**不合并、不缩放**，空输入照样不出错
+  汇到一起，imageN 插槽自动增长，图片**补边合并成单一批次、不缩放**，
+  下游一次收全部图，空输入照样不出错
 
 ---
 
@@ -44,7 +45,7 @@
 | `LoadImageHervinai` | Load Image Hervinai 空输入安全图像 | `hervinai-none` | `IMAGE`, `MASK` |
 | `LoadAudioHervinai` | Load Audio Hervinai 空输入安全音频 | `hervinai-none` | `AUDIO` |
 | `LoadVideoHervinai` | Load Video Hervinai 空输入安全视频 | `hervinai-none` | `VIDEO`, `IMAGE`, `AUDIO` |
-| `BatchImagesEmptyHervinai` | Batch Images Empty Hervinai 空输入安全多图汇聚 | `hervinai-none` | `IMAGE`（列表）, `AUDIO`, `VIDEO` |
+| `BatchImagesEmptyHervinai` | Batch Images Empty Hervinai 空输入安全多图汇聚 | `hervinai-none` | `IMAGE`（批次）, `AUDIO`, `VIDEO` |
 
 在节点搜索框输入 `Hervinai` 即可找到。
 
@@ -53,8 +54,8 @@
 > 详见下面「视频抽帧输出 IMAGE」「音轨输出 AUDIO」与「帧处理参数」三节。
 >
 > `BatchImagesEmptyHervinai` 是**多图汇聚**节点：把多路 `IMAGE`、一路 `VIDEO`、
-> 一路 `AUDIO` 汇到一起输出。图片走**列表输出**（每张图独立一项，不合并、不缩放），
-> imageN 输入插槽连满会自动增长。详见下面「多图汇聚节点」一节。
+> 一路 `AUDIO` 汇到一起输出。图片**补边对齐后拼成单一批次**（不缩放、不变形），
+> 下游一次收全部图；imageN 输入插槽连满会自动增长。详见下面「多图汇聚节点」一节。
 
 ---
 
@@ -306,27 +307,30 @@ ComfyUI/
 
 | 输出 | 类型 | 说明 |
 |---|---|---|
-| `images` | `IMAGE`（**列表**） | 每路输入图片独立一项，**不合并、不缩放** |
+| `images` | `IMAGE`（**单一批次**） | 所有输入图补边对齐后拼成 `[N,H,W,C]`，**不缩放** |
 | `audio` | `AUDIO` | 音频输入**原样透传** |
 | `video` | `VIDEO` | 视频输入**原样透传** |
 
-**图片不合并、不缩放。** `images` 走的是 ComfyUI 的**列表输出**
-（`OUTPUT_IS_LIST`）：每个输入源是列表里独立的一项，保留各自的原始尺寸。
-输入本身是批次（比如 `[5,H,W,C]`）就整批作为一项，不拆帧；
-视频抽出的帧序列整体作为一项，排在所有 imageN 之后。
-这样不同尺寸的图片可以共存，不会被强制对齐到同一分辨率。
+**补边合并、不缩放。** `images` 是**单个批次张量** `[N,H,W,C]`：
+所有输入图（含视频抽出的帧）按序拼进同一个批次，下游节点**一次收全部图**。
+不同尺寸的图要拼进一个批次必须对齐宽高，这里用**补边（pad）而非缩放**——
+每张图保持原始像素与比例，只在右 / 下补零边到全局最大宽高。
+输入本身是批次（比如 `[5,H,W,C]`）就整批并入，不拆帧；
+视频抽出的帧序列排在所有 imageN 之后。
 
-> 这与核心的 `Batch Images` 节点**不同**——那个会把图片缩放到同一尺寸再
-> 拼成一个批次。本节点刻意不做合并，保留每张图的原始样子。
+> 这与核心的 `Batch Images` 节点**不同**——那个会把图片**缩放**到同一尺寸再
+> 拼批次。本节点只补边、不缩放，每张图不变形。
+>
+> 也**不用列表输出**：列表输出（`OUTPUT_IS_LIST`）会让 ComfyUI 对下游做
+> 「按项映射」，下游每张图单独执行一次（接 LLM 就变成一次理解一张）。
+> 单一批次才能让下游一次看到全部图。
 
 **音频、视频纯透传。** `audio` / `video` 输出就是把对应的输入原样传出去，
 不做任何处理。**音频输入为空时输出 `None`，不会自动去借用视频的音轨。**
 
 **空输入不出错。** 任何一路输入空着都不会报错：
 
-- 图片全空 → `images` 输出**空列表** `[]`。下游接到空列表会被 ComfyUI
-  **静默跳过**（不执行、不报错），整条支路安静地不跑——这比输出 `None`
-  更安全（`None` 流到下游会炸出类型错误）。
+- 图片全空 → `images` 输出 `None`（与本包其它加载节点的空输入语义一致）。
 - 音频空 → `audio` 输出 `None`。
 - 视频空 → `video` 输出 `None`，也不抽帧。
 

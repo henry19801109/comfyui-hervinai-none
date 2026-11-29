@@ -35,8 +35,9 @@ Deleting the directory uninstalls it.
 - **Extra outputs on the video node** — `IMAGE` (decoded frames) and `AUDIO` (the sound
   track), plus a set of VHS-style frame processing parameters
 - **Multi-image aggregation node** — `BatchImagesEmptyHervinai` gathers several images /
-  a video / an audio clip into one place, with auto-growing imageN slots, **no merging
-  and no resizing** of images, and the same empty-input safety
+  a video / an audio clip into one place, with auto-growing imageN slots, images
+  **pad-merged into a single batch without resizing**, so downstream sees all images
+  at once, and the same empty-input safety
 
 ---
 
@@ -47,7 +48,7 @@ Deleting the directory uninstalls it.
 | `LoadImageHervinai` | Load Image Hervinai (empty-input safe) | `hervinai-none` | `IMAGE`, `MASK` |
 | `LoadAudioHervinai` | Load Audio Hervinai (empty-input safe) | `hervinai-none` | `AUDIO` |
 | `LoadVideoHervinai` | Load Video Hervinai (empty-input safe) | `hervinai-none` | `VIDEO`, `IMAGE`, `AUDIO` |
-| `BatchImagesEmptyHervinai` | Batch Images Empty Hervinai (empty-input safe) | `hervinai-none` | `IMAGE` (list), `AUDIO`, `VIDEO` |
+| `BatchImagesEmptyHervinai` | Batch Images Empty Hervinai (empty-input safe) | `hervinai-none` | `IMAGE` (batch), `AUDIO`, `VIDEO` |
 
 Just type `Hervinai` in the node search box.
 
@@ -57,10 +58,10 @@ Just type `Hervinai` in the node search box.
 > "Audio track as AUDIO output" and "Frame processing parameters" sections below.
 >
 > `BatchImagesEmptyHervinai` is a **multi-image aggregation** node: it gathers several
-> `IMAGE` inputs, one `VIDEO` and one `AUDIO` into a single set of outputs. Images use
-> a **list output** (each image is its own item, no merging, no resizing), and the
-> imageN input slots grow automatically as you fill them. See the "Multi-image
-> aggregation" section below.
+> `IMAGE` inputs, one `VIDEO` and one `AUDIO` into a single set of outputs. Images are
+> **pad-aligned and merged into one batch** (no resizing, no distortion), so downstream
+> receives all images at once; the imageN input slots grow automatically as you fill
+> them. See the "Multi-image aggregation" section below.
 
 ---
 
@@ -333,20 +334,26 @@ slots are reclaimed, but at least two are always kept. Dynamic slots are ordered
 
 | Output | Type | Notes |
 |---|---|---|
-| `images` | `IMAGE` (**list**) | each input image is its own item, **no merging, no resizing** |
+| `images` | `IMAGE` (**single batch**) | all input images pad-aligned and merged into `[N,H,W,C]`, **no resizing** |
 | `audio` | `AUDIO` | the audio input, **passed through unchanged** |
 | `video` | `VIDEO` | the video input, **passed through unchanged** |
 
-**No merging, no resizing.** `images` uses ComfyUI's **list output**
-(`OUTPUT_IS_LIST`): every input source is a separate item in the list, keeping its
-own original size. An input that is itself a batch (e.g. `[5,H,W,C]`) stays whole as
-one item, not split into frames; the frames extracted from the video form one item,
-placed after all the imageN. Images of different sizes can coexist — nothing is
-forced to a common resolution.
+**Pad-merged into one batch, no resizing.** `images` is a **single batch tensor**
+`[N,H,W,C]`: all input images (including the frames extracted from the video) are
+concatenated in order into one batch, so a downstream node **receives all images at
+once**. Different-sized images must share H/W to live in one batch, and this is done
+by **padding, not resizing** — each image keeps its original pixels and aspect ratio,
+with zero-padding added on the right/bottom up to the global max H/W. An input that is
+itself a batch (e.g. `[5,H,W,C]`) is merged whole, not split into frames; the frames
+extracted from the video are placed after all the imageN.
 
-> This is **different** from core's `Batch Images` node, which resizes images to a
-> common size and stacks them into one batch. This node deliberately does not merge;
-> it keeps each image as-is.
+> This is **different** from core's `Batch Images` node, which **resizes** images to a
+> common size before stacking them. This node only pads — no image is distorted.
+>
+> It also does **not** use list output: a list output (`OUTPUT_IS_LIST`) makes ComfyUI
+> **map over items** downstream, running the downstream node once per image (feeding an
+> LLM would then mean "understand one image per call"). Only a single batch lets the
+> downstream node see all images at once.
 
 **Audio and video are pure passthrough.** The `audio` / `video` outputs simply forward
 the corresponding input, with no processing. **When the audio input is empty the
@@ -354,10 +361,8 @@ output is `None` — it does not borrow the video's sound track.**
 
 **No error on empty input.** Leaving any input empty never raises:
 
-- all images empty → `images` outputs an **empty list** `[]`. A downstream node that
-  receives an empty list is **silently skipped** by ComfyUI (not executed, no error),
-  so the whole branch quietly does nothing — safer than outputting `None` (which would
-  blow up downstream with a type error).
+- all images empty → `images` outputs `None` (consistent with the empty-input semantics
+  of this package's other loader nodes).
 - audio empty → `audio` outputs `None`.
 - video empty → `video` outputs `None`, and no frames are extracted.
 

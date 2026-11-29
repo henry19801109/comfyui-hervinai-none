@@ -19,26 +19,31 @@ BatchImagesEmptyHervinai —— 空输入安全的多图 / 视频 / 音频汇聚
 ================  ==============  ==========================================
 端口              类型            说明
 ================  ==============  ==========================================
-``images``        IMAGE（列表）   每张图**独立一项**，保留原始尺寸，
-                                  **不合并、不缩放**。
+``images``        IMAGE（批次）   所有输入图**补边对齐后拼成单一批次**
+                                  ``[N, H, W, C]``，**不缩放**（像素不变形，
+                                  只是空白补边）。下游一次收全部图。
 ``audio``         AUDIO           音频输入原样透传；没接就是 ``None``。
 ``video``         VIDEO           视频输入原样透传；没接就是 ``None``。
 ================  ==============  ==========================================
 
-为什么 IMAGE 用「列表输出」而不是「批次合并」
---------------------------------------------
+为什么 IMAGE 用「补边合并的单一批次」而不是「列表输出」
+------------------------------------------------------
 ComfyUI 节点之间传的 IMAGE 是 torch 张量（不是 base64——base64 只出现在
-保存 / 预览传输那一步）。把多张图叠成一个批次张量 ``[N, H, W, C]`` 要求
-宽高一致，就得缩放对齐。用户明确不要合并处理，所以这里用
-``OUTPUT_IS_LIST = (True, False, False)``：
+保存 / 预览传输那一步）。
 
-- 每张输入图（本身可能就是个批次）作为列表里的**一项**，原样保留；
-- 下游节点会**按项逐个执行**（ComfyUI 的列表映射机制），
-  不同尺寸的图各走各的，互不干扰；
-- 全空时返回 ``[]``。核心 ``execution.py`` 的 ``merge_result_data``
-  对列表输出做的是 ``value.extend(result[i])``——返回 ``None`` 会直接
-  ``TypeError``，**必须返回列表**。而下游拿到空列表会被静默跳过
-  （不执行、不报错），这正好符合本包「空输入不出错」的语义。
+早先版本用 ``OUTPUT_IS_LIST = (True, ...)`` 让每张图独立一项、不合并。
+但列表输出会触发核心的**按项映射**（``_async_map_node_over_list`` 逐下标
+切片）：下游节点**每张图单独执行一次**。接 LLM 时就变成"一次理解一张、
+分开输出"，而不是"一次看全部图"。用户实测后要求改为一起输出。
+
+所以现在 ``OUTPUT_IS_LIST = (False, False, False)``，``images`` 是**单个**
+批次张量：把所有输入图（含视频抽出的帧）按序拼成 ``[N, H, W, C]``。
+不同尺寸的图要拼进同一个批次必须对齐宽高，这里用**补边（pad）而非缩放**：
+每张图保持原始像素与比例，只在右 / 下补零边到全局最大宽高。
+这样下游 LLM / 采样器一次收到全部图，且每张图不变形。
+
+- 全空时返回 ``None``（与本包其它加载节点的空输入语义一致）。
+- 只有一路输入时原样返回该张量，不做多余复制。
 
 实现风格
 --------
@@ -68,6 +73,10 @@ _DEFAULT_MAX_FRAMES = 16
 # 测试注入口：离线测试可以往这里塞一个抽帧函数。
 # 生产环境保持 None，走下面的 _video_frames() 正常路径。
 VIDEO_EXTRACTOR = None
+
+# 测试注入口：离线测试可以往这里塞一个合并函数（不依赖真 torch）。
+# 生产环境保持 None，走下面的 _merge_pad() 正常路径。
+IMAGE_MERGER = None
 
 
 def _is_empty_image(value) -> bool:
@@ -156,6 +165,43 @@ def _video_frames(video, max_frames: int):
     return images
 
 
+def _merge_pad(items):
+    """把多路 IMAGE 张量补边对齐后拼成单一批次 ``[N, H, W, C]``。
+
+    **不缩放**：每张图保持原始像素与比例，只在右 / 下补零边到全局最大
+    宽高（通道数也取最大，不足补零）。这样不同尺寸的图能共存于一个批次，
+    下游 LLM / 采样器一次收全部图，且每张图不变形。
+
+    惰性 import torch：离线测试没有真 torch，可通过 ``IMAGE_MERGER``
+    注入替代实现；生产环境走这里。
+    """
+    import torch
+
+    tensors = []
+    for t in items:
+        if getattr(t, "ndim", len(getattr(t, "shape", ()))) == 3:
+            t = t.unsqueeze(0)
+        tensors.append(t)
+
+    if len(tensors) == 1:
+        return tensors[0]
+
+    max_h = max(t.shape[1] for t in tensors)
+    max_w = max(t.shape[2] for t in tensors)
+    max_c = max(t.shape[3] for t in tensors)
+
+    padded = []
+    for t in tensors:
+        b, h, w, c = t.shape
+        if h == max_h and w == max_w and c == max_c:
+            padded.append(t)
+            continue
+        out = torch.zeros((b, max_h, max_w, max_c), dtype=t.dtype, device=t.device)
+        out[:, :h, :w, :c] = t
+        padded.append(out)
+    return torch.cat(padded, dim=0)
+
+
 class BatchImagesEmptyHervinai:
     """多图 / 视频 / 音频汇聚，全部输入可空，不报错。"""
 
@@ -182,16 +228,17 @@ class BatchImagesEmptyHervinai:
 
     RETURN_TYPES = ("IMAGE", "AUDIO", "VIDEO")
     RETURN_NAMES = ("images", "audio", "video")
-    # IMAGE 走列表输出：每张图独立一项，不合并、不缩放。
+    # IMAGE 走单一批次输出：补边对齐后拼成 [N,H,W,C]，不缩放。
+    # 不用列表输出——列表会让下游按项逐个执行（LLM 一次只看一张）。
     # AUDIO / VIDEO 是普通单值输出。
-    OUTPUT_IS_LIST = (True, False, False)
+    OUTPUT_IS_LIST = (False, False, False)
 
     FUNCTION = "run"
     CATEGORY = "hervinai-none"
     DESCRIPTION = (
         "多图 / 视频 / 音频汇聚（空输入安全）。"
-        "每张图保留原始尺寸、独立一项输出（列表），不合并缩放；"
-        "音频与视频原样透传；全部为空时图像输出空列表、音视频输出 None。"
+        "所有图补边对齐后拼成单一批次输出（不缩放、不变形），下游一次收全部图；"
+        "音频与视频原样透传；全部为空时图像 / 音频 / 视频输出 None。"
     )
 
     @classmethod
@@ -210,7 +257,7 @@ class BatchImagesEmptyHervinai:
             max_frames = 0
 
         # ---- 收集图像：image0 → image1 → image2..N（按数字序）----
-        images = []
+        items = []
         declared = (("image0", image0), ("image1", image1))
         dynamic = []
         for key, value in kwargs.items():
@@ -221,22 +268,27 @@ class BatchImagesEmptyHervinai:
 
         for _name, value in list(declared) + [(f"image{n}", v) for n, v in dynamic]:
             if not _is_empty_image(value):
-                # 原样保留：不缩放、不合并。输入本身是批次就整批作为一项。
-                images.append(value)
+                # 原样收集：不缩放。输入本身是批次就整批并入。
+                items.append(value)
 
-        # ---- 视频：抽帧并入列表末尾；VIDEO 端口原样透传 ----
+        # ---- 视频：抽帧并入末尾；VIDEO 端口原样透传 ----
         video_out = video if video is not None else None
         if video is not None:
             frames = _video_frames(video, max_frames)
             if not _is_empty_image(frames):
-                images.append(frames)
+                items.append(frames)
 
         # ---- 音频：纯透传（用户确认：视频有音轨也不自动借用）----
         audio_out = _empty_audio(audio)
 
-        # 列表输出必须是 list（核心 merge_result_data 会 extend 它），
-        # 空就是 []，绝不能是 None。
-        return (images, audio_out, video_out)
+        # ---- 图像：补边合并成单一批次；全空 → None ----
+        if not items:
+            images_out = None
+        else:
+            merger = IMAGE_MERGER if IMAGE_MERGER is not None else _merge_pad
+            images_out = merger(items)
+
+        return (images_out, audio_out, video_out)
 
 
 NODE_CLASS_MAPPINGS = {
@@ -249,5 +301,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
 
 logger.info(
     "%s BatchImagesEmptyHervinai 已注册（V1，动态 imageN 输入，"
-    "IMAGE 列表输出 + AUDIO/VIDEO 透传）", LOG_TAG,
+    "IMAGE 补边合并单一批次 + AUDIO/VIDEO 透传）", LOG_TAG,
 )
