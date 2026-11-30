@@ -36,12 +36,17 @@ comfyui-hervinai-none —— 帧缩放工具（共享）
 
 缩放语义（与 VHS 对齐）
 ----------------------
-- 两个都不填（都是 0）→ **不缩放**，保持原始尺寸；
+- 三个都不填（都是 0）→ **不缩放**，保持原始尺寸；
 - 只填 ``custom_width`` → 高度按**原比例**算；
 - 只填 ``custom_height`` → 宽度按**原比例**算；
-- 两个都填 → **强制拉伸**到指定尺寸。
+- 两个都填 → **强制拉伸**到指定尺寸；
+- **填 ``custom_length``（长边）** → 按长边缩放，短边按**原比例**算。
 
 宽高只填一个时保持宽高比（与 VHS 一致）。
+
+⚠️ **长边优先**：``custom_length > 0`` 时忽略 ``custom_width`` /
+``custom_height``（长边是"最粗"的约束，同时决定两个维度；
+两者冲突时长边说了算）。
 
 ⚠️ **结果宽高一定是偶数**（见下面「为什么要对齐到 2」）。
 
@@ -73,15 +78,16 @@ _ALIGNMENT = 2
 
 
 
-def target_size(width, height, custom_width, custom_height):
+def target_size(width, height, custom_width, custom_height, custom_length=0):
     """按 VHS 的语义算出目标尺寸。
 
     返回 ``(width, height)``；``(0, 0)`` 表示不用缩放。
 
-    - 两个都 <= 0 → ``(0, 0)``（不缩放）
+    - 三个都 <= 0 → ``(0, 0)``（不缩放）
     - 只给宽度 → 高度 = ``round(height * custom_width / width)``
     - 只给高度 → 宽度 = ``round(width * custom_height / height)``
     - 两个都给 → 拉伸到 ``(custom_width, custom_height)``
+    - **给了长边** → 按长边缩放，短边按原比例算（见下）
 
     ⚠️ **返回的宽高一定都是偶数**（对齐到 2）——
     yuv420p 编码器要求宽高是 2 的倍数，而核心的
@@ -91,6 +97,11 @@ def target_size(width, height, custom_width, custom_height):
 
     对齐方式是**向内取整**（``v - v % 2``），不改变用户填的那个维度
     （只给宽度时，高度被向内取整；宽度保持用户填的值）。
+
+    ⚠️ **长边优先**：``custom_length > 0`` 时**忽略** ``custom_width`` /
+    ``custom_height``。长边是"最粗"的约束（它同时决定了两个维度），
+    而宽高是"最细"的（只管一个维度）。两者冲突时长边说了算——
+    否则用户填了长边却看到宽高生效，会以为长边参数坏了。
     """
     try:
         custom_width = int(custom_width or 0)
@@ -100,13 +111,30 @@ def target_size(width, height, custom_width, custom_height):
         custom_height = int(custom_height or 0)
     except Exception:
         custom_height = 0
+    try:
+        custom_length = int(custom_length or 0)
+    except Exception:
+        custom_length = 0
 
-    if custom_width <= 0 and custom_height <= 0:
+    if custom_width <= 0 and custom_height <= 0 and custom_length <= 0:
         return (0, 0)
     if width <= 0 or height <= 0:
         return (0, 0)
 
-    if custom_height <= 0:
+    if custom_length > 0:
+        # 长边模式：把长边设成 custom_length，短边按原比例算。
+        #
+        # ⚠️ 先把长边对齐到偶数，再按比例算短边——
+        # 这样宽高比才精确（短边算完也要向内取整到偶数）。
+        #
+        # 横屏（宽 >= 高）→ 长边是宽度；竖屏（高 > 宽）→ 长边是高度。
+        if width >= height:
+            new_w = _align_even(custom_length)
+            new_h = int(round(height * (new_w / width)))
+        else:
+            new_h = _align_even(custom_length)
+            new_w = int(round(width * (new_h / height)))
+    elif custom_height <= 0:
         # 只给了宽度 → 高度按原比例
         # ⚠️ 先把**用户填的宽度**对齐，再按比例算高度——
         # 这样"只给一个维度"时宽高比才精确（见下面说明）。

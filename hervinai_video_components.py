@@ -8,13 +8,13 @@ GetVideoComponentHervinai —— 视频拆分成 VIDEO + IMAGE（空输入安全
 
 功能
 ----
-输入一个 ``VIDEO``，输出四路：
+输入一个 ``VIDEO``（可选）和一张 ``IMAGE``（可选），输出四路：
 
 =====================  ======  ==========================================
 端口                   类型    说明
 =====================  ======  ==========================================
 ``video``              VIDEO   **按配置重建**的视频（帧数 / 帧率与 ``images`` 一致，**无音轨**）
-``images``             IMAGE   按配置抽出的帧，**单个批次** ``[N,H,W,C]``
+``images``             IMAGE   按配置抽出的帧 + 可选的那张图片，**单个批次** ``[N,H,W,C]``
 ``audio``              AUDIO   抽取窗口内的音轨（视频没音轨时是 ``None``）
 ``fps``                FLOAT   抽出的帧的**内容帧率**，供下游保持原速
 =====================  ======  ==========================================
@@ -22,9 +22,9 @@ GetVideoComponentHervinai —— 视频拆分成 VIDEO + IMAGE（空输入安全
 核心的官方节点 ``GetVideoComponents`` 只能一次性解出**全部**帧
 （10 秒 30fps 的 1080p 视频 = 300 帧 × 24MB ≈ 7.4 GB），
 既没有帧数上限，也没有帧率控制、也没有隔帧取、也不能跳过开头、
-也不能改输出尺寸。本节点补上这六个控制。
+也不能改输出尺寸。本节点补上这几个控制，外加一张图片入口。
 
-六个配置参数
+配置参数
 ------------
 =====================  ======  ==========================================
 参数                   默认    含义
@@ -35,30 +35,46 @@ GetVideoComponentHervinai —— 视频拆分成 VIDEO + IMAGE（空输入安全
 ``skip_first_frames``  0       跳过开头的帧数
 ``custom_width``       0       目标宽度。``0`` = 保持原始宽度
 ``custom_height``      0       目标高度。``0`` = 保持原始高度
+``custom_length``      0       目标**长边**。``0`` = 不启用长边模式
 =====================  ======  ==========================================
 
 .. note::
 
-   ``skip_first_frames`` / ``custom_width`` / ``custom_height``
-   放在**最后**是有意的：
+   ``skip_first_frames`` / ``custom_width`` / ``custom_height`` /
+   ``custom_length`` 放在**最后**是有意的：
    ComfyUI 的 ``widgets_values`` 是按**位置**读的数组，
    插在中间会让老工作流里存的 ``select_every_nth`` 被当成
    ``skip_first_frames``，而隔帧取悄悄变回默认值 1——
    行为直接变了。放最后则老工作流读不到它们，保持默认值。
 
-缩放（custom_width / custom_height）
-------------------------------------
+缩放（custom_width / custom_height / custom_length）
+---------------------------------------------------
 与本包 ``LoadVideoHervinai`` 的缩放参数**完全同一套实现**
 （同一个 ``hervinai_frame_utils`` 模块），语义与 VHS 对齐：
 
-- 两个都不填 → 不缩放；
+- 三个都不填 → 不缩放；
 - 只填 ``custom_width`` → 高度按**原比例**算；
 - 只填 ``custom_height`` → 宽度按**原比例**算；
-- 两个都填 → 强制拉伸。
+- 两个都填 → 强制拉伸；
+- **填 ``custom_length``（长边）** → 按长边缩放，短边按**原比例**算。
+
+⚠️ **长边优先**：``custom_length > 0`` 时忽略 ``custom_width`` /
+``custom_height``。
 
 缩放**在抽帧之后、重建视频之前**做，所以 ``images`` 口和
 ``video`` 口的尺寸**完全一致**。**帧数不变**，只改空间尺寸；
 音轨与分辨率无关，不受影响。
+
+图片输入（image）
+-----------------
+除视频外还接受**一张图片**（``image`` 口，可空）：
+
+- **只接图片、没接视频** → 这张图当**单帧素材**处理，
+  ``images`` 输出它（经过缩放），``video`` / ``audio`` / ``fps`` 输出 ``None``；
+- **两个都接** → ``images`` 批次 = ``[图片][视频帧]``，
+  图片排在**前面**（占第 0 行）。图片按**同一套缩放规则**处理，
+  之后与视频帧**补边合并**成单一批次（不拉伸、不变形，
+  与本包 ``BatchImagesEmptyHervinai`` 的补边语义一致）。
 
 处理顺序与 VHS / 本包 ``LoadVideoHervinai`` 完全一致::
 
@@ -143,6 +159,7 @@ _DEFAULT_SKIP_FIRST_FRAMES = 0
 _DEFAULT_SELECT_EVERY_NTH = 1
 _DEFAULT_CUSTOM_WIDTH = 0
 _DEFAULT_CUSTOM_HEIGHT = 0
+_DEFAULT_CUSTOM_LENGTH = 0
 
 
 def _import_frame_utils():
@@ -205,6 +222,11 @@ _target_size, _scale_frames = _import_frame_utils()
 #     -> (images, audio)
 # 生产环境保持 None，走正常路径。
 VIDEO_EXTRACTOR = None
+
+# 测试注入口：离线测试可以往这里塞一个"补边合并"函数，
+# 签名与 ``_merge_pad`` 一致：``(list_of_tensors) -> tensor``。
+# 生产环境保持 None，走正常路径。
+IMAGE_MERGER = None
 
 
 def _safe_int(value, default: int) -> int:
@@ -356,16 +378,17 @@ def _degraded_extract(video, max_frames: int, select_every_nth: int, fps: float,
     return (images, audio)
 
 
-def _resize_images(images, custom_width, custom_height):
-    """按 ``custom_width`` / ``custom_height`` 缩放帧序列。
+def _resize_images(images, custom_width, custom_height, custom_length=0):
+    """按 ``custom_width`` / ``custom_height`` / ``custom_length`` 缩放帧序列。
 
     语义与本包的 ``LoadVideoHervinai`` **完全一致**（同一个
     ``hervinai_frame_utils`` 实现）：
 
-    - 两个都不填 → 不缩放；
+    - 三个都不填 → 不缩放；
     - 只填宽度 → 高度按原比例算；
     - 只填高度 → 宽度按原比例算；
-    - 两个都填 → 强制拉伸。
+    - 两个都填 → 强制拉伸；
+    - **填长边** → 按长边缩放，短边按原比例算（**长边优先**）。
 
     **帧数不变**，只改空间尺寸。缩放失败（工具不可用 / 形状不对）
     时返回原张量，不让整个节点失败。
@@ -383,7 +406,7 @@ def _resize_images(images, custom_width, custom_height):
         return images
 
     try:
-        tw, th = _target_size(w, h, custom_width, custom_height)
+        tw, th = _target_size(w, h, custom_width, custom_height, custom_length)
     except Exception:
         return images
 
@@ -398,6 +421,61 @@ def _resize_images(images, custom_width, custom_height):
             LOG_TAG, exc,
         )
         return images
+
+
+def _as_batch(tensor):
+    """把 IMAGE 张量统一成 4 维 ``[N,H,W,C]``。
+
+    单张图是 3 维 ``[H,W,C]`` → 补成 ``[1,H,W,C]``。
+    """
+    if tensor is None:
+        return None
+    try:
+        shape = getattr(tensor, "shape", None)
+        if shape is None:
+            return None
+        ndim = getattr(tensor, "ndim", len(shape))
+        if ndim == 3:
+            return tensor.unsqueeze(0)
+        return tensor
+    except Exception:
+        return None
+
+
+def _merge_pad(tensors):
+    """把多路 IMAGE 张量**补边对齐**后拼成单一批次 ``[N,H,W,C]``。
+
+    **不缩放**：每张图保持原始像素与比例，只在右 / 下补零边到全局
+    最大宽高（通道数也取最大）。与本包 ``BatchImagesEmptyHervinai``
+    的补边语义**一致**。
+
+    惰性 import torch：离线测试可以用 ``IMAGE_MERGER`` 注入替代实现。
+    """
+    items = [t for t in tensors if t is not None]
+    if not items:
+        return None
+    if len(items) == 1:
+        return items[0]
+
+    import torch
+
+    max_h = max(int(t.shape[1]) for t in items)
+    max_w = max(int(t.shape[2]) for t in items)
+    max_c = max(int(t.shape[3]) for t in items)
+
+    padded = []
+    for t in items:
+        b = int(t.shape[0])
+        h = int(t.shape[1])
+        w = int(t.shape[2])
+        c = int(t.shape[3])
+        if h == max_h and w == max_w and c == max_c:
+            padded.append(t)
+            continue
+        out = torch.zeros((b, max_h, max_w, max_c), dtype=t.dtype, device=t.device)
+        out[:, :h, :w, :c] = t
+        padded.append(out)
+    return torch.cat(padded, dim=0)
 
 
 def _build_video(images, frame_rate, source_video):
@@ -530,9 +608,25 @@ class GetVideoComponentHervinai:
                     "step": 1,
                     "display": "number",
                 }),
+                # ⚠️ 同样必须放在**最后**：widgets_values 是按位置读的。
+                #
+                # 长边模式：把视频分辨率的**长边**设成这个值，
+                # 短边按原比例自动算。
+                # ⚠️ **长边优先**——填了它，custom_width / custom_height
+                # 会被忽略（长边是"最粗"的约束，同时决定两个维度）。
+                "custom_length": ("INT", {
+                    "default": _DEFAULT_CUSTOM_LENGTH,
+                    "min": 0,
+                    "max": 16384,
+                    "step": 1,
+                    "display": "number",
+                }),
             },
             "optional": {
                 "video": ("VIDEO",),
+                # 单张图片（可空）。只接图片没接视频时，
+                # 这张图当单帧素材处理。
+                "image": ("IMAGE",),
             },
         }
 
@@ -609,13 +703,14 @@ class GetVideoComponentHervinai:
         return _degraded_extract(video, max_frames, select_every_nth, fps,
                                  skip_first_frames)
 
-    def run(self, video=None,
+    def run(self, video=None, image=None,
             max_frames=_DEFAULT_MAX_FRAMES,
             fps=_DEFAULT_FPS,
             skip_first_frames=_DEFAULT_SKIP_FIRST_FRAMES,
             select_every_nth=_DEFAULT_SELECT_EVERY_NTH,
             custom_width=_DEFAULT_CUSTOM_WIDTH,
-            custom_height=_DEFAULT_CUSTOM_HEIGHT):
+            custom_height=_DEFAULT_CUSTOM_HEIGHT,
+            custom_length=_DEFAULT_CUSTOM_LENGTH):
         # ---- 参数归一化（用户可能填了奇怪的值）----
         max_frames = _safe_int(max_frames, _DEFAULT_MAX_FRAMES)
         if max_frames < 0:
@@ -641,21 +736,58 @@ class GetVideoComponentHervinai:
         if custom_height < 0:
             custom_height = 0
 
+        custom_length = _safe_int(custom_length, _DEFAULT_CUSTOM_LENGTH)
+        if custom_length < 0:
+            custom_length = 0
+
         # ---- 空输入：全部输出 None，不报错 ----
-        if video is None:
+        #
+        # video 和 image **都是可空**的，两个都没接才真的没素材。
+        has_image = not _is_empty_tensor(image)
+        if video is None and not has_image:
             return (None, None, None, None)
 
-        # ---- 抽帧 + 音轨 ----
-        images, audio = self._extract(video, max_frames, select_every_nth, fps,
-                                      skip_first_frames)
+        # ---- 抽帧 + 音轨（没接视频时没有帧、没有音轨）----
+        if video is not None:
+            video_frames, audio = self._extract(video, max_frames,
+                                                select_every_nth, fps,
+                                                skip_first_frames)
+        else:
+            video_frames, audio = (None, None)
 
         # ---- 缩放（在抽帧之后、重建视频之前）----
         #
-        # 必须**先缩放再重建 video**：重建用的就是 images，
-        # 这样 video 口和 images 口的尺寸才一致。
+        # 必须**先缩放再重建 video**：重建用的就是视频帧，
+        # 这样 video 口和 images 口里的视频帧尺寸才一致。
         #
         # 缩放**不影响音轨**（音轨与分辨率无关）。
-        images = _resize_images(images, custom_width, custom_height)
+        video_frames = _resize_images(video_frames, custom_width, custom_height,
+                                      custom_length)
+
+        # ---- 图片：同一套缩放规则 ----
+        #
+        # 图片按**它自己的**原始尺寸套用同一组参数（长边/宽高）。
+        scaled_image = _resize_images(_as_batch(image), custom_width,
+                                      custom_height, custom_length)
+
+        # ---- images 批次 = [图片][视频帧] ----
+        #
+        # 图片排在**前面**（占第 0 行）。两者尺寸不同时**补边**合并
+        # （不拉伸、不变形），与本包 BatchImagesEmptyHervinai 一致。
+        if scaled_image is not None and video_frames is not None:
+            merger = IMAGE_MERGER if IMAGE_MERGER is not None else _merge_pad
+            try:
+                images = merger([scaled_image, video_frames])
+            except Exception as exc:
+                logger.warning(
+                    "%s 合并图片与视频帧失败（%s），退回只用视频帧。",
+                    LOG_TAG, exc,
+                )
+                images = video_frames
+        elif scaled_image is not None:
+            images = scaled_image
+        else:
+            images = video_frames
 
         # ---- 内容帧率 ----
         #
@@ -673,14 +805,19 @@ class GetVideoComponentHervinai:
         # images 完全一致，下游拿到的就是"配置后的视频"。
         # 重建**不带音轨**：原音轨是完整长度，带上会把输出时长拉回
         # 原始时长，就和配置对不上了。要音轨走 audio 口。
-        out_video = _build_video(images, out_fps, video)
+        #
+        # ⚠️ 重建**只用视频帧**，**不把图片混进去**——
+        # 否则视频会多出一帧、时长也变不对。
+        # 所以只有视频帧（没有图片）时，images 口和 video 口的
+        # 尺寸才严格一致；接了图片时 images 是补边后的合并批次。
+        out_video = _build_video(video_frames, out_fps, video)
 
         # ⚠ 返回顺序必须与 RETURN_TYPES / RETURN_NAMES **严格一致**：
         #   0 video  1 images  2 audio  3 fps
         # 前端按槽位下标取返回值，顺序错了会张冠李戴。
         return (
-            out_video,  # video  按配置重建的视频
-            images,     # images 单一批次
+            out_video,  # video  按配置重建的视频（只用视频帧）
+            images,     # images 单一批次 [图片][视频帧]
             audio,      # audio  抽取窗口内的音轨
             out_fps,    # fps    内容帧率
         )

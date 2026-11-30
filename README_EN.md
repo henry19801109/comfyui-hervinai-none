@@ -42,10 +42,13 @@ Deleting the directory uninstalls it.
 - **Video splitting node** — `GetVideoComponentHervinai` splits a VIDEO into
   VIDEO + IMAGE + AUDIO + FPS, with `max_frames` (frame cap), `fps` (target frame
   rate), `select_every_nth` (frame stride), `skip_first_frames` (skip the opening
-  frames) and `custom_width` / `custom_height` (output size — fill one and the other
-  follows the aspect ratio) controls. Frames come out as a **single batch** so
-  downstream sees them all at once, and the VIDEO socket is rebuilt from the same
-  configuration **without a sound track**
+  frames), `custom_width` / `custom_height` (output size — fill one and the other
+  follows the aspect ratio) and `custom_length` (the **long side** — the short side
+  follows the aspect ratio, and the long side wins over width/height) controls.
+  Frames come out as a **single batch** so downstream sees them all at once, and the
+  VIDEO socket is rebuilt from the same configuration **without a sound track**.
+  It also accepts **one image**, which joins the video frames in the `images`
+  output (image first)
 
 ---
 
@@ -441,7 +444,8 @@ node never declared it, so the backend just collects them with `**kwargs`.
 ### Video splitting: GetVideoComponentHervinai
 
 The fifth node, `GetVideoComponentHervinai`, splits one `VIDEO` into
-`VIDEO` + `IMAGE` + `AUDIO` + `FLOAT`.
+`VIDEO` + `IMAGE` + `AUDIO` + `FLOAT`. It can also take **one image**, which
+joins the video frames in the `images` output.
 
 **How does it differ from core's `Get Video Components`?**
 
@@ -449,7 +453,7 @@ Core's node can only decode **every** frame at once — a 10-second 30fps 1080p 
 is 300 frames × 24MB ≈ **7.4 GB**, which will blow up memory, and it offers neither
 frame rate control nor a frame stride, nor any way to skip the opening frames.
 
-This node adds all six:
+This node adds all seven:
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -459,9 +463,10 @@ This node adds all six:
 | `skip_first_frames` | `0` | **How many opening frames to skip** (start from frame N) |
 | `custom_width` | `0` | Target width. `0` = keep the original width |
 | `custom_height` | `0` | Target height. `0` = keep the original height |
+| `custom_length` | `0` | Target **long side**. `0` = long-side mode off |
 
 > ⚠️ **Newly added parameters always go last** (`skip_first_frames` →
-> `custom_width` → `custom_height`).
+> `custom_width` → `custom_height` → `custom_length`).
 > ComfyUI reads `widgets_values` as a **positional** array, so putting a new
 > parameter in the middle would make **older workflows** read their saved
 > `select_every_nth` as `skip_first_frames`, while the stride silently falls
@@ -473,7 +478,7 @@ This node adds all six:
 > If the skip exceeds the video length, no frames can be extracted and all four
 > outputs are `None`.
 
-**Scaling (`custom_width` / `custom_height`)**
+**Scaling (`custom_width` / `custom_height` / `custom_length`)**
 
 These are the **same implementation** as the identically named parameters on
 `Load Video Hervinai` (one shared `hervinai_frame_utils` module), and follow
@@ -481,10 +486,30 @@ VHS semantics:
 
 | What you fill | Result |
 |---|---|
-| Neither (both 0) | **No scaling** — the original size is kept |
+| None (all 0) | **No scaling** — the original size is kept |
 | Only `custom_width` | The height is computed from the **original aspect ratio** (1920×1080 → 480×**270**) |
 | Only `custom_height` | The width is computed from the original aspect ratio |
 | Both | **Stretched** to exactly that size |
+| `custom_length` (long side) | The **long side** becomes that value, the **short side follows the original ratio** |
+
+**How the long-side mode works**
+
+- Landscape (width ≥ height) → the long side is the **width**;
+- Portrait (height > width) → the long side is the **height**;
+- The short side is computed from the **original ratio**, then rounded inward to
+  an even number.
+
+Examples: a 1080×1872 portrait source with `custom_length=960` → **554×960**;
+a 1920×1080 landscape source with `custom_length=1280` → **1280×720**.
+
+> ⚠️ **The long side wins.** When `custom_length > 0`, `custom_width` and
+> `custom_height` are **ignored**. The long side is the *coarsest* constraint
+> (it determines both dimensions) while width/height are the *finest* (each
+> governs one dimension) — when they conflict, the long side has the final say.
+> Otherwise you would fill in the long side, watch width/height take effect, and
+> assume the long-side parameter was broken.
+
+Other shared behaviour:
 
 - The **frame count does not change** — only the spatial dimensions;
 - Scaling runs **after** extraction, so the `images` and `video` outputs have
@@ -500,18 +525,41 @@ VHS semantics:
   > **Since v1.0.13 the result is aligned to even automatically** — you no longer
   > have to fill in both dimensions to get a savable video.
 
+**Image input (`image`)**
+
+Besides `video`, the node also accepts **one image** (the `image` socket, optional
+as well):
+
+| What you connect | `images` output | `video` / `audio` / `fps` outputs |
+|---|---|---|
+| **Image only** | The image is treated as **single-frame material** and output (after scaling) | all `None` |
+| **Video only** | The extracted frames | normal output |
+| **Both** | The batch is **`[image][video frames]`** — the image comes **first** (row 0) | normal output (the `video` output holds only the video frames) |
+
+- The image is scaled with the **same rules** (long side / width / height apply to
+  the image's *own* original dimensions);
+- When the image and the video frames differ in size they are **pad-merged**
+  (no stretching, no distortion), matching the padding semantics of this package's
+  `Batch Images Empty Hervinai`;
+- ⚠️ The **`video` output is rebuilt from the video frames only** — the image
+  never becomes an extra frame of the video, so the video's frame count and
+  duration are unaffected;
+- ⚠️ With an image connected, the video frames sit **one row further down** in
+  the `images` batch (row 0 is the image).
+
 **Input**
 
 | Input | Type | Description |
 |---|---|---|
 | `video` | `VIDEO` | The video to split (optional — leaving it unconnected is legal) |
+| `image` | `IMAGE` | One image (optional); can be connected alongside `video` |
 
 **Outputs**
 
 | Output | Type | Description |
 |---|---|---|
-| `video` | `VIDEO` | The video **rebuilt from the same configuration** — its frame count, frame rate and dimensions match `images`, **no sound track** |
-| `images` | `IMAGE` (**single batch**) | The extracted frames, `[N,H,W,C]`, so downstream sees them all at once |
+| `video` | `VIDEO` | The video **rebuilt from the same configuration** — its frame count, frame rate and dimensions match the video frames inside `images`, **no sound track** |
+| `images` | `IMAGE` (**single batch**) | `[image][video frames]` pad-aligned into `[N,H,W,C]`, so downstream sees them all at once |
 | `audio` | `AUDIO` | The sound track inside the extraction window; `None` if the video has no audio |
 | `fps` | `FLOAT` | The **effective frame rate** of the extracted frames, so downstream can keep the original speed |
 
@@ -555,8 +603,9 @@ is far faster than seeking frame by frame.
 
 **The `video` socket is rebuilt from the same configuration, not passed through.**
 Downstream gets the video *after* `max_frames` / `fps` / `skip_first_frames` /
-`select_every_nth` / `custom_width` / `custom_height` were applied — its frame
-count, frame rate and dimensions match `images` **exactly**.
+`select_every_nth` / `custom_width` / `custom_height` / `custom_length` were
+applied — its frame count, frame rate and dimensions match the video frames inside
+`images` **exactly**.
 
 The rebuild uses core's `InputImpl.VideoFromComponents` — the same class core's
 `Create Video` node uses.
