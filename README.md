@@ -9,7 +9,7 @@
 而不会中断整条流水线。
 
 **核心节点完全不受影响**——本包不覆盖、不修改 `LoadImage` / `LoadAudio` /
-`LoadVideo`，只是新增了四个独立节点。删掉本目录就等于卸载。
+`LoadVideo`，只是新增了五个独立节点。删掉本目录就等于卸载。
 
 ![三个节点拖到画布上，文件下拉框默认都是空的 none](docs/nodes-empty-by-default.png)
 
@@ -26,7 +26,7 @@
 
 - **空输入不报错**：不选文件时输出 `None`，而不是抛异常中断整条流水线
 - **默认就是空**：节点拖到画布上不会自动填入第一个文件
-- **不碰核心节点**：只新增 `*Hervinai` 四个节点，核心的 `LoadImage` /
+- **不碰核心节点**：只新增 `*Hervinai` 五个节点，核心的 `LoadImage` /
   `LoadAudio` / `LoadVideo` 行为完全不变
 - **预览不丢**：图片、视频、音频三种预览都保留
 - **零新依赖**：只用 ComfyUI 核心已有的 numpy / torch / Pillow / av
@@ -36,6 +36,10 @@
   汇到一起，imageN 插槽自动增长，最多 3 路视频 + 3 路音频，
   图片**补边合并成单一批次、不缩放**，下游一次收全部图，
   视频帧用计数口区分，空输入照样不出错
+- **视频拆分节点**：`GetVideoComponentHervinai` 把 VIDEO 拆成
+  VIDEO + IMAGE + AUDIO + FPS，可配 `max_frames`（最多多少帧）、
+  `fps`（目标帧率）、`select_every_nth`（隔几帧取一帧），
+  帧是**单一批次**下游一次收全，VIDEO 原样透传保留音轨与预览
 
 ---
 
@@ -47,6 +51,7 @@
 | `LoadAudioHervinai` | Load Audio Hervinai 空输入安全音频 | `hervinai-none` | `AUDIO` |
 | `LoadVideoHervinai` | Load Video Hervinai 空输入安全视频 | `hervinai-none` | `VIDEO`, `IMAGE`, `AUDIO` |
 | `BatchImagesEmptyHervinai` | Batch Images Empty Hervinai 空输入安全多图汇聚 | `hervinai-none` | `IMAGE`（批次）, `AUDIO`×3, `VIDEO`×3, `INT`×4 |
+| `GetVideoComponentHervinai` | Get Video Component Hervinai 空输入安全视频拆分 | `hervinai-none` | `VIDEO`, `IMAGE`（批次）, `AUDIO`, `FLOAT` |
 
 在节点搜索框输入 `Hervinai` 即可找到。
 
@@ -58,6 +63,12 @@
 > 最多 3 路 `AUDIO` 汇到一起输出。图片**补边对齐后拼成单一批次**（不缩放、不变形），
 > 下游一次收全部图；视频帧用计数口区分；imageN 输入插槽连满会自动增长。
 > 详见下面「多图汇聚节点」一节。
+>
+> `GetVideoComponentHervinai` 是**视频拆分**节点：输入一个 `VIDEO`，
+> 输出 `VIDEO`（原样透传）+ `IMAGE`（按配置抽的帧）+ `AUDIO`（音轨）+
+> `FLOAT`（内容帧率）。核心的 `Get Video Components` 只能一次解出全部帧，
+> 这个节点多了帧数上限、目标帧率和隔帧取三个控制。
+> 详见下面「视频拆分节点」一节。
 
 ---
 
@@ -86,6 +97,7 @@ ComfyUI/
         ├── __init__.py
         ├── hervinai_none_nodes.py
         ├── hervinai_batch_images.py
+        ├── hervinai_video_components.py
         ├── requirements.txt
         ├── web/
         │   └── hervinai_none.js
@@ -377,6 +389,83 @@ ComfyUI/
 前面「V3 classproperty 缓存」那个坑。动态的 image2..imageN 输入
 不需要在后端逐个声明——ComfyUI 对**已连线**的输入，即使节点没声明，
 也照样从上游取值透传，后端用 `**kwargs` 接收即可。
+
+### 视频拆分节点 GetVideoComponentHervinai
+
+第五个节点 `GetVideoComponentHervinai` 把一个 `VIDEO` 拆成
+`VIDEO` + `IMAGE` + `AUDIO` + `FLOAT`。
+
+**它和核心的 `Get Video Components` 有什么区别？**
+
+核心那个节点只能一次性解出**全部**帧——10 秒 30fps 的 1080p 视频
+就是 300 帧 × 24MB ≈ **7.4 GB**，几乎必爆内存，而且没有帧率控制、
+也没有隔帧取。
+
+本节点补上这三个控制：
+
+| 参数 | 默认 | 含义 |
+|---|---|---|
+| `max_frames` | `30` | 最多抽多少帧。`0` = 不限 |
+| `fps` | `24` | 目标帧率。`0` = 保持源帧率；其它值 = 重采样到这个帧率 |
+| `select_every_nth` | `1` | 隔几帧取一帧。`1` = 全取 |
+
+**输入**
+
+| 输入 | 类型 | 说明 |
+|---|---|---|
+| `video` | `VIDEO` | 要拆的视频（可选，没接也合法） |
+
+**输出**
+
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `video` | `VIDEO` | **原视频对象原样透传**，保留音轨与画布预览 |
+| `images` | `IMAGE`（**单一批次**） | 按配置抽出的帧，`[N,H,W,C]`，下游一次收全部帧 |
+| `audio` | `AUDIO` | 抽取窗口内的音轨；视频没音轨时是 `None` |
+| `fps` | `FLOAT` | 抽出的帧的**内容帧率**，供下游保持原速 |
+
+**最终每秒多少帧 = `fps / select_every_nth`。**
+比如 `fps=24`、`select_every_nth=2` → 内容帧率 12，即每秒 12 帧。
+`fps` 输出口给的就是这个值——把它接到下游 `Create Video` 的 fps 上，
+重建出来的视频速度和原片一致。
+
+> 注意 `fps=0` 时（保持源帧率），`fps` 口给的是**源帧率**，
+> 不是 0。这样下游拿到的永远是一个真实可用的帧率。
+
+**处理顺序是「重采样帧率 → 隔帧取 → 帧数封顶」。**
+帧率重采样放在隔帧取**之前**，跟 VHS 的 `fps=` 滤镜位置一样——
+两者的顺序换了结果就不一样（先隔帧再重采样，丢帧的模式会变）。
+
+**取帧路径与核心 `Get Video Components` 完全一致。**
+核心那个节点走的是 `video.get_components().images`，本节点走**同一条**，
+所以像素格式、旋转角（rotation metadata）、10bit / HDR 的处理
+都与核心一致，不会出现"颜色对不上"或"方向歪了"。
+
+区别在于核心会解出**全部**帧，而本节点先用 `as_trimmed()` 把时间窗口
+裁短，让核心的解码器**只解需要的帧就停**，而不是解完再丢。
+连续窗口对视频编码最友好（顺序解码），比逐帧随机 seek 快得多。
+
+> 比如 30fps 的视频、`max_frames=10`、`select_every_nth=3`，
+> 解码窗口是 `10 × 3 / 30 = 1` 秒——只解 30 帧，而不是解完整个视频再丢掉 95%。
+
+**`video` 口是原样透传，不按配置重建。**
+重建视频要重新编码，会**丢掉原始音轨**，画布预览也得重新编码才出得来
+（编码失败预览就没了），代价远大于收益。
+所以帧处理参数只作用于 `images` / `audio` 两路。
+
+> 所以 `video` 和 `images` 描述的是同一个视频，但**帧可能不是一一对应**：
+> `video` 是原视频，`images` 是按上面参数处理过的帧序列。
+> 需要"两者完全一致"时，用核心的 `Get Video Components` 节点。
+
+**空输入不出错。** `video` 没接、或者上游输出是 `None` 时，
+`video` / `images` / `audio` / `fps` **全部输出 `None`**。
+抽帧失败（视频损坏等）也是降级：`images` 输出 `None`，
+`video` 仍然原样透传（**接了的东西不会被悄悄丢掉**）。
+
+**`images` 是单个批次，不是列表。**
+和 `BatchImagesEmptyHervinai` 一样，本节点所有输出口都是单值输出。
+列表输出会让 ComfyUI 对下游做「按项映射」，下游**每帧单独执行一次**
+（接 LLM 就变成一次理解一帧）。单一批次才能让下游一次看到全部帧。
 
 ### 关于下游
 
@@ -716,6 +805,7 @@ if (!isImageUploadInput(n)) throw Error('Image upload widget requires imageInput
 | `__init__.py` | 包入口，导出 `NODE_CLASS_MAPPINGS` / `NODE_DISPLAY_NAME_MAPPINGS`，并通过 `WEB_DIRECTORY` 注册前端目录 |
 | `hervinai_none_nodes.py` | 后端节点实现（前三个加载节点，V1 / V3 双路径） |
 | `hervinai_batch_images.py` | 第四个节点 `BatchImagesEmptyHervinai`（多图汇聚，V1，独立文件） |
+| `hervinai_video_components.py` | 第五个节点 `GetVideoComponentHervinai`（视频拆分，V1，独立文件） |
 | `web/hervinai_none.js` | 前端补丁：默认空值 + 音频播放器补齐 + 多图插槽自动增长 |
 | `requirements.txt` | 无额外依赖，留空 |
 | `README.md` | 本文档（中文） |

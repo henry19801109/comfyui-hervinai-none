@@ -30,6 +30,25 @@ except Exception as _batch_exc:  # pragma: no cover
         "前三个节点不受影响：%s", _batch_exc,
     )
 
+# 第五个节点：GetVideoComponentHervinai（独立文件，不改任何已有节点）。
+# 同样是 try/except：它加载失败只少这一个节点，别的照常工作
+# （降级哲学，见 topics/01）。
+try:
+    from .hervinai_video_components import (
+        NODE_CLASS_MAPPINGS as _VIDEO_CLASS_MAPPINGS,
+        NODE_DISPLAY_NAME_MAPPINGS as _VIDEO_DISPLAY_MAPPINGS,
+    )
+    NODE_CLASS_MAPPINGS = {**NODE_CLASS_MAPPINGS, **_VIDEO_CLASS_MAPPINGS}
+    NODE_DISPLAY_NAME_MAPPINGS = {
+        **NODE_DISPLAY_NAME_MAPPINGS, **_VIDEO_DISPLAY_MAPPINGS,
+    }
+except Exception as _video_exc:  # pragma: no cover
+    import logging
+    logging.getLogger("hervinai-none").warning(
+        "[hervinai-none] GetVideoComponentHervinai 加载失败，"
+        "其余节点不受影响：%s", _video_exc,
+    )
+
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
 
 # 便于在 ComfyUI 的自定义节点列表 / 日志里识别本包

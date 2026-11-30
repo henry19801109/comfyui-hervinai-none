@@ -9,7 +9,7 @@ When the file dropdown has no file chosen, the node no longer raises an error �
 workflows: a branch with no asset simply goes dead, without tearing down the whole pipeline.
 
 **Core nodes are left completely untouched.** This package does not override or modify
-`LoadImage` / `LoadAudio` / `LoadVideo`; it only adds four new standalone nodes.
+`LoadImage` / `LoadAudio` / `LoadVideo`; it only adds five new standalone nodes.
 Deleting the directory uninstalls it.
 
 ![The three nodes on the canvas, with every file dropdown defaulting to an empty none](docs/nodes-empty-by-default.png)
@@ -28,7 +28,7 @@ Deleting the directory uninstalls it.
 
 - **No error on empty input** — outputs `None` instead of raising and killing the pipeline
 - **Empty by default** — dropping the node on the canvas does not auto-fill the first file
-- **Core nodes untouched** — only adds the four `*Hervinai` nodes; core `LoadImage` /
+- **Core nodes untouched** — only adds the five `*Hervinai` nodes; core `LoadImage` /
   `LoadAudio` / `LoadVideo` behave exactly as before
 - **Previews preserved** — image, video and audio previews all still work
 - **Zero new dependencies** — uses only numpy / torch / Pillow / av, all already in core
@@ -39,6 +39,11 @@ Deleting the directory uninstalls it.
   images **pad-merged into a single batch without resizing**, so downstream sees all
   images at once, video frames distinguished by count outputs, and the same
   empty-input safety
+- **Video splitting node** — `GetVideoComponentHervinai` splits a VIDEO into
+  VIDEO + IMAGE + AUDIO + FPS, with `max_frames` (frame cap), `fps` (target frame
+  rate) and `select_every_nth` (frame stride) controls. Frames come out as a
+  **single batch** so downstream sees them all at once, and the VIDEO socket passes
+  the original object through so the sound track and preview survive
 
 ---
 
@@ -50,6 +55,7 @@ Deleting the directory uninstalls it.
 | `LoadAudioHervinai` | Load Audio Hervinai (empty-input safe) | `hervinai-none` | `AUDIO` |
 | `LoadVideoHervinai` | Load Video Hervinai (empty-input safe) | `hervinai-none` | `VIDEO`, `IMAGE`, `AUDIO` |
 | `BatchImagesEmptyHervinai` | Batch Images Empty Hervinai (empty-input safe) | `hervinai-none` | `IMAGE` (batch), `AUDIO`×3, `VIDEO`×3, `INT`×4 |
+| `GetVideoComponentHervinai` | Get Video Component Hervinai (empty-input safe) | `hervinai-none` | `VIDEO`, `IMAGE` (batch), `AUDIO`, `FLOAT` |
 
 Just type `Hervinai` in the node search box.
 
@@ -63,6 +69,12 @@ Just type `Hervinai` in the node search box.
 > **pad-aligned and merged into one batch** (no resizing, no distortion), so downstream
 > receives all images at once; the imageN input slots grow automatically as you fill
 > them. See the "Multi-image aggregation" section below.
+>
+> `GetVideoComponentHervinai` is a **video splitting** node: one `VIDEO` in,
+> `VIDEO` (passed through unchanged) + `IMAGE` (the extracted frames) + `AUDIO`
+> (the sound track) + `FLOAT` (the effective frame rate) out. Core's
+> `Get Video Components` can only decode every frame at once; this node adds a frame
+> cap, a target frame rate and a frame stride. See the "Video splitting" section below.
 
 ---
 
@@ -92,6 +104,7 @@ ComfyUI/
         ├── __init__.py
         ├── hervinai_none_nodes.py
         ├── hervinai_batch_images.py
+        ├── hervinai_video_components.py
         ├── requirements.txt
         ├── web/
         │   └── hervinai_none.js
@@ -411,6 +424,86 @@ it sidesteps the "V3 classproperty cache" trap entirely. The dynamic image2..ima
 inputs don't need to be declared one by one on the backend — for an input that is
 **wired up**, ComfyUI fetches the value from upstream and passes it through even if the
 node never declared it, so the backend just collects them with `**kwargs`.
+
+### Video splitting: GetVideoComponentHervinai
+
+The fifth node, `GetVideoComponentHervinai`, splits one `VIDEO` into
+`VIDEO` + `IMAGE` + `AUDIO` + `FLOAT`.
+
+**How does it differ from core's `Get Video Components`?**
+
+Core's node can only decode **every** frame at once — a 10-second 30fps 1080p clip
+is 300 frames × 24MB ≈ **7.4 GB**, which will blow up memory, and it offers neither
+frame rate control nor a frame stride.
+
+This node adds all three:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `max_frames` | `30` | Frame cap. `0` = unlimited |
+| `fps` | `24` | Target frame rate. `0` = keep the source rate; anything else resamples to it |
+| `select_every_nth` | `1` | Frame stride. `1` = take every frame |
+
+**Input**
+
+| Input | Type | Description |
+|---|---|---|
+| `video` | `VIDEO` | The video to split (optional — leaving it unconnected is legal) |
+
+**Outputs**
+
+| Output | Type | Description |
+|---|---|---|
+| `video` | `VIDEO` | The **original video object, passed through unchanged** — sound track and canvas preview survive |
+| `images` | `IMAGE` (**single batch**) | The extracted frames, `[N,H,W,C]`, so downstream sees them all at once |
+| `audio` | `AUDIO` | The sound track inside the extraction window; `None` if the video has no audio |
+| `fps` | `FLOAT` | The **effective frame rate** of the extracted frames, so downstream can keep the original speed |
+
+**The effective frame rate is `fps / select_every_nth`.**
+With `fps=24` and `select_every_nth=2` that's 12 — twelve frames per second.
+The `fps` output carries exactly that value; wire it into the fps of a downstream
+`Create Video` and the rebuilt clip runs at the original speed.
+
+> Note that with `fps=0` (keep the source rate) the `fps` output carries the
+> **source** frame rate, not 0. Downstream always gets a usable number.
+
+**The processing order is "resample frame rate → frame stride → frame cap".**
+Rate resampling happens *before* the stride, matching VHS's `fps=` filter — swap
+the two and the pattern of dropped frames changes.
+
+**The frame extraction path is identical to core's `Get Video Components`.**
+Core's node goes through `video.get_components().images`, and so does this node, so
+pixel format, rotation metadata and 10bit / HDR handling all match core — no
+"colours don't match" or "the video is sideways".
+
+The difference is that core decodes **every** frame, while this node first trims the
+time window with `as_trimmed()` so the core decoder **stops once it has enough
+frames** instead of decoding everything and throwing most of it away. A continuous
+window is the friendliest thing you can hand a video codec (sequential decoding) and
+is far faster than seeking frame by frame.
+
+> For example, on a 30fps video with `max_frames=10` and `select_every_nth=3`, the
+> decode window is `10 × 3 / 30 = 1` second — only 30 frames get decoded, instead of
+> decoding the whole clip and dropping 95% of it.
+
+**The `video` socket is a passthrough, not a rebuild.** Rebuilding the video means
+re-encoding, which **drops the original sound track**, and the canvas preview would
+need re-encoding too (no preview if that fails) — far more cost than benefit.
+So the frame parameters only affect the `images` / `audio` outputs.
+
+> So `video` and `images` describe the same video, but the **frames may not line up
+> one to one**: `video` is the original, `images` is the frame sequence after the
+> parameters above. Use core's `Get Video Components` when you need them identical.
+
+**No error on empty input.** When `video` is unconnected, or the upstream output is
+`None`, all four outputs — `video` / `images` / `audio` / `fps` — output `None`.
+A failed extraction degrades the same way: `images` outputs `None` while `video` is
+still passed through (**nothing you connect gets silently dropped**).
+
+**`images` is a single batch, not a list.** Like `BatchImagesEmptyHervinai`, every
+output socket here is single-valued. A list output makes ComfyUI map over the items
+for the downstream node, so it runs **once per frame** (wired to an LLM that becomes
+"one frame per call"). Only a single batch lets downstream see all the frames at once.
 
 ### About downstream nodes
 
@@ -781,6 +874,7 @@ which reads as "frontend patch loaded: LoadVideoHervinai".
 | `__init__.py` | Package entry point; exports `NODE_CLASS_MAPPINGS` / `NODE_DISPLAY_NAME_MAPPINGS` and registers the frontend directory via `WEB_DIRECTORY` |
 | `hervinai_none_nodes.py` | Backend node implementation (the first three loaders, V1 / V3 dual path) |
 | `hervinai_batch_images.py` | The fourth node `BatchImagesEmptyHervinai` (multi-image aggregation, V1, standalone file) |
+| `hervinai_video_components.py` | The fifth node `GetVideoComponentHervinai` (video splitting, V1, standalone file) |
 | `web/hervinai_none.js` | Frontend patch: empty default value + audio player + auto-growing image slots |
 | `requirements.txt` | No extra dependencies, intentionally empty |
 | `README.md` | The Chinese documentation |
