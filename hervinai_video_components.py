@@ -21,10 +21,10 @@ GetVideoComponentHervinai —— 视频拆分成 VIDEO + IMAGE（空输入安全
 
 核心的官方节点 ``GetVideoComponents`` 只能一次性解出**全部**帧
 （10 秒 30fps 的 1080p 视频 = 300 帧 × 24MB ≈ 7.4 GB），
-既没有帧数上限，也没有帧率控制、也没有隔帧取。
-本节点补上这三个控制。
+既没有帧数上限，也没有帧率控制、也没有隔帧取、也不能跳过开头。
+本节点补上这四个控制。
 
-三个配置参数
+四个配置参数
 ------------
 =====================  ======  ==========================================
 参数                   默认    含义
@@ -32,11 +32,20 @@ GetVideoComponentHervinai —— 视频拆分成 VIDEO + IMAGE（空输入安全
 ``max_frames``         30      最多抽多少帧。``0`` = 不限
 ``fps``                24      目标帧率。``0`` = 保持源帧率；其它值 = 重采样
 ``select_every_nth``   1       隔几帧取一帧。``1`` = 全取
+``skip_first_frames``  0       跳过开头的帧数
 =====================  ======  ==========================================
+
+.. note::
+
+   ``skip_first_frames`` 放在**最后一个**是有意的：
+   ComfyUI 的 ``widgets_values`` 是按**位置**读的数组，
+   插在中间会让老工作流里存的 ``select_every_nth`` 被当成
+   ``skip_first_frames``，而隔帧取悄悄变回默认值 1——
+   行为直接变了。放最后则老工作流读不到它，保持默认 0。
 
 处理顺序与 VHS / 本包 ``LoadVideoHervinai`` 完全一致::
 
-    重采样帧率 → 隔帧取 → 帧数封顶
+    跳过开头 → 重采样帧率 → 隔帧取 → 帧数封顶
 
 帧率重采样放在隔帧取**之前**（VHS 的 ``fps=`` 滤镜就在
 ``select_every_nth`` 之前），两者的顺序换了结果就不一样。
@@ -110,6 +119,7 @@ LOG_TAG = "[hervinai-none]"
 # 默认值（与用户约定的接口一致）
 _DEFAULT_MAX_FRAMES = 30
 _DEFAULT_FPS = 24.0
+_DEFAULT_SKIP_FIRST_FRAMES = 0
 _DEFAULT_SELECT_EVERY_NTH = 1
 
 # 测试注入口：离线测试可以往这里塞一个抽帧函数，签名与
@@ -200,7 +210,8 @@ def _import_extractor():
         return None
 
 
-def _degraded_extract(video, max_frames: int, select_every_nth: int, fps: float):
+def _degraded_extract(video, max_frames: int, select_every_nth: int, fps: float,
+                       skip_first_frames: int = 0):
     """退化抽帧路径：直接 ``video.get_components()``。
 
     正常路径（``_extract_video_components``）会先用 ``as_trimmed()``
@@ -221,6 +232,13 @@ def _degraded_extract(video, max_frames: int, select_every_nth: int, fps: float)
 
     if images is None:
         return (None, audio)
+
+    # 跳过开头（与正常路径同一套顺序：跳过 → 重采样 → 隔帧 → 封顶）
+    if skip_first_frames > 0:
+        try:
+            images = images[skip_first_frames:]
+        except Exception:
+            pass
 
     # 帧率重采样：按时间戳就近挑帧（与正常路径同一套逻辑）。
     src_fps = _source_fps(video)
@@ -361,6 +379,20 @@ class GetVideoComponentHervinai:
                     "step": 1,
                     "display": "number",
                 }),
+                # ⚠️ 必须放在**最后**：ComfyUI 的 ``widgets_values`` 是按
+                # **位置**读的数组。插在中间会让老工作流里的
+                # ``[max_frames, fps, select_every_nth]`` 变成
+                # ``[max_frames, fps, skip_first_frames]``——
+                # 老的 select_every_nth 被当成 skip，且 select 悄悄
+                # 变回默认值 1，行为直接变了。放最后则老工作流读不到
+                # 新的那项，它保持默认值 0。
+                "skip_first_frames": ("INT", {
+                    "default": _DEFAULT_SKIP_FIRST_FRAMES,
+                    "min": 0,
+                    "max": 1000000,
+                    "step": 1,
+                    "display": "number",
+                }),
             },
             "optional": {
                 "video": ("VIDEO",),
@@ -390,6 +422,7 @@ class GetVideoComponentHervinai:
     DESCRIPTION = (
         "视频拆分：VIDEO 进，VIDEO + IMAGE + AUDIO + FPS 出。"
         "按 max_frames（最多多少帧，默认 30）、fps（目标帧率，默认 24）、"
+        "skip_first_frames（跳过开头多少帧，默认 0）、"
         "select_every_nth（隔几帧取一帧，默认 1）配置抽帧；"
         "images 是单个批次，下游一次收全部帧；"
         "video 按同一配置重建（帧数/帧率与 images 一致，不带音轨以免时长变回原长）；"
@@ -402,7 +435,8 @@ class GetVideoComponentHervinai:
         return True
 
     @staticmethod
-    def _extract(video, max_frames: int, select_every_nth: int, fps: float):
+    def _extract(video, max_frames: int, select_every_nth: int, fps: float,
+                 skip_first_frames: int = 0):
         """抽帧 + 取音轨。返回 ``(images, audio)``。
 
         优先复用本包 ``LoadVideoHervinai`` 的那条抽帧流水线
@@ -420,7 +454,7 @@ class GetVideoComponentHervinai:
                 images, audio = extractor(
                     video,
                     max_frames,
-                    skip_first_frames=0,
+                    skip_first_frames=skip_first_frames,
                     select_every_nth=select_every_nth,
                     force_rate=fps,
                 )
@@ -433,11 +467,13 @@ class GetVideoComponentHervinai:
                     "退回核心 get_components：%s", LOG_TAG, exc,
                 )
 
-        return _degraded_extract(video, max_frames, select_every_nth, fps)
+        return _degraded_extract(video, max_frames, select_every_nth, fps,
+                                 skip_first_frames)
 
     def run(self, video=None,
             max_frames=_DEFAULT_MAX_FRAMES,
             fps=_DEFAULT_FPS,
+            skip_first_frames=_DEFAULT_SKIP_FIRST_FRAMES,
             select_every_nth=_DEFAULT_SELECT_EVERY_NTH):
         # ---- 参数归一化（用户可能填了奇怪的值）----
         max_frames = _safe_int(max_frames, _DEFAULT_MAX_FRAMES)
@@ -448,6 +484,10 @@ class GetVideoComponentHervinai:
         if fps < 0:
             fps = 0.0
 
+        skip_first_frames = _safe_int(skip_first_frames, _DEFAULT_SKIP_FIRST_FRAMES)
+        if skip_first_frames < 0:
+            skip_first_frames = 0
+
         select_every_nth = _safe_int(select_every_nth, _DEFAULT_SELECT_EVERY_NTH)
         if select_every_nth < 1:
             select_every_nth = 1
@@ -457,7 +497,8 @@ class GetVideoComponentHervinai:
             return (None, None, None, None)
 
         # ---- 抽帧 + 音轨 ----
-        images, audio = self._extract(video, max_frames, select_every_nth, fps)
+        images, audio = self._extract(video, max_frames, select_every_nth, fps,
+                                      skip_first_frames)
 
         # ---- 内容帧率 ----
         #
@@ -498,6 +539,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
 
 logger.info(
     "%s GetVideoComponentHervinai 已注册（V1，VIDEO 进 VIDEO+IMAGE+AUDIO+FPS 出，"
-    "max_frames=%d / fps=%s / select_every_nth=%d，全空输出 None）",
-    LOG_TAG, _DEFAULT_MAX_FRAMES, _DEFAULT_FPS, _DEFAULT_SELECT_EVERY_NTH,
+    "max_frames=%d / fps=%s / skip_first_frames=%d / select_every_nth=%d，全空输出 None）",
+    LOG_TAG, _DEFAULT_MAX_FRAMES, _DEFAULT_FPS, _DEFAULT_SKIP_FIRST_FRAMES,
+    _DEFAULT_SELECT_EVERY_NTH,
 )

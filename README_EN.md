@@ -41,9 +41,10 @@ Deleting the directory uninstalls it.
   empty-input safety
 - **Video splitting node** — `GetVideoComponentHervinai` splits a VIDEO into
   VIDEO + IMAGE + AUDIO + FPS, with `max_frames` (frame cap), `fps` (target frame
-  rate) and `select_every_nth` (frame stride) controls. Frames come out as a
-  **single batch** so downstream sees them all at once, and the VIDEO socket is
-  rebuilt from the same configuration **without a sound track**
+  rate), `select_every_nth` (frame stride) and `skip_first_frames` (skip the opening
+  frames) controls. Frames come out as a **single batch** so downstream sees them all
+  at once, and the VIDEO socket is rebuilt from the same configuration **without a
+  sound track**
 
 ---
 
@@ -75,7 +76,8 @@ Just type `Hervinai` in the node search box.
 > `IMAGE` (the extracted frames) +
 > `AUDIO` (the sound track) + `FLOAT` (the effective frame rate) out. Core's
 > `Get Video Components` can only decode every frame at once; this node adds a frame
-> cap, a target frame rate and a frame stride. See the "Video splitting" section below.
+> cap, a target frame rate, a frame stride and a "skip the opening frames" control.
+> See the "Video splitting" section below.
 
 ---
 
@@ -435,15 +437,23 @@ The fifth node, `GetVideoComponentHervinai`, splits one `VIDEO` into
 
 Core's node can only decode **every** frame at once — a 10-second 30fps 1080p clip
 is 300 frames × 24MB ≈ **7.4 GB**, which will blow up memory, and it offers neither
-frame rate control nor a frame stride.
+frame rate control nor a frame stride, nor any way to skip the opening frames.
 
-This node adds all three:
+This node adds all four:
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `max_frames` | `30` | Frame cap. `0` = unlimited |
 | `fps` | `24` | Target frame rate. `0` = keep the source rate; anything else resamples to it |
 | `select_every_nth` | `1` | Frame stride. `1` = take every frame |
+| `skip_first_frames` | `0` | How many opening frames to skip |
+
+> ⚠️ `skip_first_frames` is **deliberately last**.
+> ComfyUI reads `widgets_values` as a **positional** array, so putting a new
+> parameter in the middle would make **older workflows** read their saved
+> `select_every_nth` as `skip_first_frames`, while the stride silently falls
+> back to the default 1 — the behaviour changes under you. Last, older
+> workflows simply don't supply it, it stays at 0, and nothing changes.
 
 **Input**
 
@@ -468,7 +478,7 @@ The `fps` output carries exactly that value; wire it into the fps of a downstrea
 > Note that with `fps=0` (keep the source rate) the `fps` output carries the
 > **source** frame rate, not 0. Downstream always gets a usable number.
 
-**The processing order is "resample frame rate → frame stride → frame cap".**
+**The processing order is "skip the opening frames → resample frame rate → frame stride → frame cap".**
 Rate resampling happens *before* the stride, matching VHS's `fps=` filter — swap
 the two and the pattern of dropped frames changes.
 
@@ -488,8 +498,9 @@ is far faster than seeking frame by frame.
 > decoding the whole clip and dropping 95% of it.
 
 **The `video` socket is rebuilt from the same configuration, not passed through.**
-Downstream gets the video *after* `max_frames` / `fps` / `select_every_nth` were
-applied — its frame count and frame rate match `images` **exactly**.
+Downstream gets the video *after* `max_frames` / `fps` / `skip_first_frames` /
+`select_every_nth` were applied — its frame count and frame rate match `images`
+**exactly**.
 
 The rebuild uses core's `InputImpl.VideoFromComponents` — the same class core's
 `Create Video` node uses.
