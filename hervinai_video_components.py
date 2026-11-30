@@ -13,7 +13,7 @@ GetVideoComponentHervinai —— 视频拆分成 VIDEO + IMAGE（空输入安全
 =====================  ======  ==========================================
 端口                   类型    说明
 =====================  ======  ==========================================
-``video``              VIDEO   **按配置重建**的视频（帧数 / 帧率与 ``images`` 一致）
+``video``              VIDEO   **按配置重建**的视频（帧数 / 帧率与 ``images`` 一致，**无音轨**）
 ``images``             IMAGE   按配置抽出的帧，**单个批次** ``[N,H,W,C]``
 ``audio``              AUDIO   抽取窗口内的音轨（视频没音轨时是 ``None``）
 ``fps``                FLOAT   抽出的帧的**内容帧率**，供下游保持原速
@@ -64,9 +64,11 @@ GetVideoComponentHervinai —— 视频拆分成 VIDEO + IMAGE（空输入安全
 下游拿到的视频就是"按 max_frames / fps / select_every_nth 配置后的视频"。
 
 用核心的 ``InputImpl.VideoFromComponents`` 重建（核心 ``Create Video``
-节点用的是同一个类）。它**不会丢声音**：``VideoComponents`` dataclass
-带 ``audio`` 字段，``save_to()`` 里真的会把音轨编码进输出文件
-（AAC；WEBM 容器下是 Opus 并重采样到 48kHz）。
+节点用的是同一个类）。
+
+重建**故意不带音轨**：原音轨是完整长度，编码进容器后会把输出视频的
+时长拉回**原始时长**，而不是"抽帧后"的时长——那样 video 口就跟配置
+对不上了。要音轨请走单独的 ``audio`` 口。
 
 重建是**懒**的：``VideoFromComponents.__init__`` 只存张量，
 真正编码发生在下游调用 ``save_to()`` 时（比如 ``Save Video`` 节点），
@@ -259,15 +261,16 @@ def _degraded_extract(video, max_frames: int, select_every_nth: int, fps: float)
     return (images, audio)
 
 
-def _build_video(images, frame_rate, source_video, audio):
+def _build_video(images, frame_rate, source_video):
     """用抽出来的帧重建一个 VIDEO 对象。
 
     用核心的 ``InputImpl.VideoFromComponents``——核心 ``Create Video``
     节点用的就是同一个类。
 
-    **不丢声音**：``VideoComponents`` dataclass 带 ``audio`` 字段，
-    核心 ``save_to()`` 里真的会把音轨编码进输出文件
-    （AAC；WEBM 容器下是 Opus 并重采样到 48kHz）。
+    **故意不带音轨**（``audio=None``）：音轨是原视频的完整长度，
+    编码进容器后会把输出视频的时长拉回**原始时长**，而不是
+    "抽帧后"的时长。那样 video 口就和配置对不上了。
+    要音轨请走单独的 ``audio`` 口。
 
     **重建是懒的**：``__init__`` 只存张量，真正编码发生在下游调用
     ``save_to()`` 时（比如 ``Save Video`` 节点）。本节点自己不编码，
@@ -316,8 +319,9 @@ def _build_video(images, frame_rate, source_video, audio):
                 pass
 
     try:
+        # audio 故意不给：带音轨会让输出时长变回原始时长。
         return InputImpl.VideoFromComponents(
-            Types.VideoComponents(images=images, frame_rate=fps, audio=audio),
+            Types.VideoComponents(images=images, frame_rate=fps),
             bit_depth=bit_depth,
             color_space=color_space,
             chroma_subsampling=chroma_subsampling,
@@ -388,7 +392,7 @@ class GetVideoComponentHervinai:
         "按 max_frames（最多多少帧，默认 30）、fps（目标帧率，默认 24）、"
         "select_every_nth（隔几帧取一帧，默认 1）配置抽帧；"
         "images 是单个批次，下游一次收全部帧；"
-        "video 按同一配置重建（帧数/帧率与 images 一致，音轨保留）；"
+        "video 按同一配置重建（帧数/帧率与 images 一致，不带音轨以免时长变回原长）；"
         "空输入全部输出 None。"
     )
 
@@ -469,8 +473,9 @@ class GetVideoComponentHervinai:
         #
         # 不再原样透传：用抽出来的帧重新构造 VIDEO，帧数 / 帧率与
         # images 完全一致，下游拿到的就是"配置后的视频"。
-        # 音轨一起带上（VideoComponents 带 audio 字段，不丢声音）。
-        out_video = _build_video(images, out_fps, video, audio)
+        # 重建**不带音轨**：原音轨是完整长度，带上会把输出时长拉回
+        # 原始时长，就和配置对不上了。要音轨走 audio 口。
+        out_video = _build_video(images, out_fps, video)
 
         # ⚠ 返回顺序必须与 RETURN_TYPES / RETURN_NAMES **严格一致**：
         #   0 video  1 images  2 audio  3 fps

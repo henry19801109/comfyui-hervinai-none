@@ -43,7 +43,7 @@ Deleting the directory uninstalls it.
   VIDEO + IMAGE + AUDIO + FPS, with `max_frames` (frame cap), `fps` (target frame
   rate) and `select_every_nth` (frame stride) controls. Frames come out as a
   **single batch** so downstream sees them all at once, and the VIDEO socket is
-  rebuilt from the same configuration with the sound track kept
+  rebuilt from the same configuration **without a sound track**
 
 ---
 
@@ -71,7 +71,8 @@ Just type `Hervinai` in the node search box.
 > them. See the "Multi-image aggregation" section below.
 >
 > `GetVideoComponentHervinai` is a **video splitting** node: one `VIDEO` in,
-> `VIDEO` (rebuilt from the same configuration) + `IMAGE` (the extracted frames) +
+> `VIDEO` (rebuilt from the same configuration, **without a sound track**) +
+> `IMAGE` (the extracted frames) +
 > `AUDIO` (the sound track) + `FLOAT` (the effective frame rate) out. Core's
 > `Get Video Components` can only decode every frame at once; this node adds a frame
 > cap, a target frame rate and a frame stride. See the "Video splitting" section below.
@@ -454,7 +455,7 @@ This node adds all three:
 
 | Output | Type | Description |
 |---|---|---|
-| `video` | `VIDEO` | The video **rebuilt from the same configuration** — its frame count and frame rate match `images`, sound track kept |
+| `video` | `VIDEO` | The video **rebuilt from the same configuration** — its frame count and frame rate match `images`, **no sound track** |
 | `images` | `IMAGE` (**single batch**) | The extracted frames, `[N,H,W,C]`, so downstream sees them all at once |
 | `audio` | `AUDIO` | The sound track inside the extraction window; `None` if the video has no audio |
 | `fps` | `FLOAT` | The **effective frame rate** of the extracted frames, so downstream can keep the original speed |
@@ -493,9 +494,16 @@ applied — its frame count and frame rate match `images` **exactly**.
 The rebuild uses core's `InputImpl.VideoFromComponents` — the same class core's
 `Create Video` node uses.
 
-> **The sound track is kept.** `VideoComponents` carries an `audio` field, and core's
-> `save_to()` really does encode the sound track into the output file (AAC; Opus
-> resampled to 48kHz for the WEBM container).
+> **The rebuilt video carries no sound track — on purpose.**
+> The source audio track is **full length**. Core's `save_to()` encodes it into the
+> output container (AAC; Opus resampled to 48kHz for the WEBM container), and the
+> **container duration is driven by the audio stream length** — so with a sound track
+> the output clip's duration gets dragged back to the **original** duration instead of
+> the post-extraction one, and the `video` socket no longer matches the configuration.
+>
+> So the `video` socket carries picture only, and its duration is exactly
+> frames ÷ effective frame rate. For the sound, use the separate `audio` socket —
+> that one is clipped to the extraction window.
 
 > **The rebuild is lazy.** `VideoFromComponents.__init__` only stores the tensors; the
 > actual encoding happens when a downstream node calls `save_to()` (e.g. `Save Video`).

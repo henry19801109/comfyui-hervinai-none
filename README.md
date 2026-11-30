@@ -39,7 +39,7 @@
 - **视频拆分节点**：`GetVideoComponentHervinai` 把 VIDEO 拆成
   VIDEO + IMAGE + AUDIO + FPS，可配 `max_frames`（最多多少帧）、
   `fps`（目标帧率）、`select_every_nth`（隔几帧取一帧），
-  帧是**单一批次**下游一次收全，VIDEO 按同一配置重建、音轨保留
+  帧是**单一批次**下游一次收全，VIDEO 按同一配置重建、**不带音轨**
 
 ---
 
@@ -65,8 +65,8 @@
 > 详见下面「多图汇聚节点」一节。
 >
 > `GetVideoComponentHervinai` 是**视频拆分**节点：输入一个 `VIDEO`，
-> 输出 `VIDEO`（按同一配置重建）+ `IMAGE`（按配置抽的帧）+ `AUDIO`（音轨）+
-> `FLOAT`（内容帧率）。核心的 `Get Video Components` 只能一次解出全部帧，
+> 输出 `VIDEO`（按同一配置重建，**不带音轨**）+ `IMAGE`（按配置抽的帧）+
+> `AUDIO`（音轨）+ `FLOAT`（内容帧率）。核心的 `Get Video Components` 只能一次解出全部帧，
 > 这个节点多了帧数上限、目标帧率和隔帧取三个控制。
 > 详见下面「视频拆分节点」一节。
 
@@ -419,7 +419,7 @@ ComfyUI/
 
 | 输出 | 类型 | 说明 |
 |---|---|---|
-| `video` | `VIDEO` | **按配置重建**的视频，帧数 / 帧率与 `images` 一致，音轨保留 |
+| `video` | `VIDEO` | **按配置重建**的视频，帧数 / 帧率与 `images` 一致，**不带音轨** |
 | `images` | `IMAGE`（**单一批次**） | 按配置抽出的帧，`[N,H,W,C]`，下游一次收全部帧 |
 | `audio` | `AUDIO` | 抽取窗口内的音轨；视频没音轨时是 `None` |
 | `fps` | `FLOAT` | 抽出的帧的**内容帧率**，供下游保持原速 |
@@ -455,8 +455,14 @@ ComfyUI/
 重建用的是核心的 `InputImpl.VideoFromComponents`（核心 `Create Video`
 节点用的就是同一个类）。
 
-> **不会丢声音。** `VideoComponents` 带 `audio` 字段，核心 `save_to()` 里
-> 真的会把音轨编码进输出文件（AAC；WEBM 容器下是 Opus 并重采样到 48kHz）。
+> **重建的视频不带音轨，这是故意的。**
+> 原音轨是**完整长度**的。核心 `save_to()` 会把它编码进输出容器
+> （AAC；WEBM 容器下是 Opus 并重采样到 48kHz），而**容器时长是由音轨
+> 长度决定的**——带音轨的话，输出视频的时长会被拉回**原始时长**，
+> 而不是"抽帧后"的时长，那 `video` 口就跟配置对不上了。
+>
+> 所以 `video` 口只带画面，时长 = 帧数 ÷ 内容帧率，严格等于抽帧后的时长。
+> 要声音请走单独的 `audio` 口（那一路是按抽帧窗口截取的）。
 
 > **重建是懒的。** `VideoFromComponents.__init__` 只存张量，真正编码发生在
 > 下游调用 `save_to()` 时（比如 `Save Video` 节点）。本节点自己不编码，
