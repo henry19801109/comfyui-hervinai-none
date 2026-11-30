@@ -624,8 +624,28 @@ def _extract_video_components(video, max_frames: int, skip_first_frames: int = 0
     #
     # 注意重采样时**故意多解一点**（+2 帧余量）：多解出来的帧在
     # _resample_frames_by_rate 里按目标帧数精确取帧，不会影响最终帧数。
+    #
+    # ⚠️⚠️ 裁窗口的判断（v1.0.11 修掉的 bug）
+    #
+    # 旧代码是 `if available is None or need < available:`——也就是
+    # "想解的帧数 >= 跳过开头后剩下的帧数"时**整个裁剪被跳过**。
+    # 但裁剪窗口的**起点**正是 skip_first_frames 的落点，
+    # 不裁 = skip 的偏移被整个丢掉 → 解码器从第 0 帧开始解 →
+    # 输出变成开头的帧，尾部反而"消失"（用户实机测出来的现象）。
+    #
+    # 现在的规则：
+    #   - **要跳过开头** → 必须裁（窗口起点 = skip 的落点）
+    #   - **限帧数**（max_frames > 0）→ 裁到只要的那么多帧
+    #   - **两者都没有**（不限帧数 + 不跳过）→ 不裁，直接解全部
+    #     （裁了也没用，还可能因为元数据略短而削掉尾巴、截断音轨）
+    #
+    # `skip_applied` 记录"跳过开头"是否已经通过解码窗口生效了。
+    # 万一裁窗口失败（源帧率未知、视频列表为空等），退回未裁剪的
+    # 视频后**还要再切一次**，保证 skip 在任何情况下都不会丢。
     source = video
-    if fps > 0 and want > 0:
+    skip_applied = False
+    limited = max_frames > 0
+    if fps > 0 and want > 0 and (limited or skip_first_frames > 0):
         effective_rate = force_rate if resampling else fps
         if resampling:
             need = int(round(want * select_every_nth * (fps / effective_rate))) + 2
@@ -633,20 +653,48 @@ def _extract_video_components(video, max_frames: int, skip_first_frames: int = 0
             need = want * select_every_nth
         need = max(1, need)
 
-        if available is None or need < available:
-            try:
-                trimmed = video.as_trimmed(
-                    skip_first_frames / fps,
-                    need / fps,
-                    strict_duration=False,
-                )
-                if trimmed is not None:
-                    source = trimmed
-                else:
-                    # 裁剪失败（视频比声明的短）——退回到不裁剪
+        # 窗口长度夹到"跳过开头之后还剩多少帧"——
+        # 不能超出，否则会把窗口尾部伸到视频末尾之外。
+        if limited:
+            window_frames = need if available is None else min(need, available)
+            window_frames = max(1, window_frames)
+            duration = window_frames / fps
+        else:
+            # 不限帧数（max_frames=0）但要跳过开头 → 窗口一直开到视频末尾。
+            # 核心的 duration=0 表示"解到 EOF"（解码循环里
+            # `if duration and frame.pts >= end_pts` —— 0 是假值，不截断），
+            # 音轨那边 `if duration:` 同样是假值 → 不会截断音轨。
+            duration = 0.0
+
+        # 窗口起点 = 跳过开头的那些帧对应的时间。
+        #
+        # 这一步是 skip_first_frames 生效的**主要**途径——
+        # 核心的 as_trimmed(start_time, duration) 就是按 start_time
+        # 定位解码起点的（解码循环里 `frame.pts < start_pts: continue`）。
+        start_time = skip_first_frames / fps
+
+        try:
+            trimmed = video.as_trimmed(
+                start_time,
+                duration,
+                strict_duration=False,
+            )
+            if trimmed is not None:
+                source = trimmed
+                skip_applied = True
+            else:
+                # 裁剪失败 → 退回到"只跳开头、不限长度"的二次尝试。
+                # 起点还在，skip 的语义尽量保住。
+                try:
+                    trimmed = video.as_trimmed(start_time, 0, strict_duration=False)
+                    if trimmed is not None:
+                        source = trimmed
+                        skip_applied = True
+                    # 还是 None → 保持 source = video，稍后用切帧兜底
+                except Exception:
                     source = video
-            except Exception:
-                source = video
+        except Exception:
+            source = video
 
     # 走核心自己的解码路径取帧 **和** 音轨。
     #
@@ -669,6 +717,20 @@ def _extract_video_components(video, max_frames: int, skip_first_frames: int = 0
     # 所以这里只把画面置 None，音轨照常返回。
     if images is None:
         return (None, audio)
+
+    # ⚠️ 兜底：跳过开头**没有**通过解码窗口生效
+    # （裁窗口失败、源帧率未知导致 fps<=0 等）。
+    # 这时解出来的帧是从头开始的，必须自己切掉开头的那些帧，
+    # 否则 skip_first_frames 静默失效（v1.0.11 的 bug 就是这么来的）。
+    if skip_first_frames > 0 and not skip_applied:
+        try:
+            if images.shape[0] > skip_first_frames:
+                images = images[skip_first_frames:]
+            else:
+                # 跳过头了 → 一帧不剩
+                return (None, None)
+        except Exception:
+            pass
 
     # 帧率重采样：按目标帧率从源帧里挑（时间上最接近的那些帧）
     if resampling:

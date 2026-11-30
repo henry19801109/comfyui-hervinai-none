@@ -446,7 +446,7 @@ This node adds all four:
 | `max_frames` | `30` | Frame cap. `0` = unlimited |
 | `fps` | `24` | Target frame rate. `0` = keep the source rate; anything else resamples to it |
 | `select_every_nth` | `1` | Frame stride. `1` = take every frame |
-| `skip_first_frames` | `0` | How many opening frames to skip |
+| `skip_first_frames` | `0` | **How many opening frames to skip** (start from frame N) |
 
 > ⚠️ `skip_first_frames` is **deliberately last**.
 > ComfyUI reads `widgets_values` as a **positional** array, so putting a new
@@ -454,6 +454,11 @@ This node adds all four:
 > `select_every_nth` as `skip_first_frames`, while the stride silently falls
 > back to the default 1 — the behaviour changes under you. Last, older
 > workflows simply don't supply it, it stays at 0, and nothing changes.
+
+> ⚠️ `skip_first_frames` skips the **head**, not the tail.
+> Setting it to 100 **drops the first 100 frames** and starts from frame 101.
+> If the skip exceeds the video length, no frames can be extracted and all four
+> outputs are `None`.
 
 **Input**
 
@@ -496,6 +501,15 @@ is far faster than seeking frame by frame.
 > For example, on a 30fps video with `max_frames=10` and `select_every_nth=3`, the
 > decode window is `10 × 3 / 30 = 1` second — only 30 frames get decoded, instead of
 > decoding the whole clip and dropping 95% of it.
+
+> **Skipping the head works through that same decode window** (the window start is
+> `skip_first_frames ÷ source frame rate`), so the skipped frames are **never decoded**
+> and never reach the audio either — the track starts at the skipped-to moment and
+> picture and sound stay strictly aligned.
+> ⚠️ v1.0.10 and earlier had a bug: when "the number of frames wanted ≥ the frames
+> left after the skip" the trim was **skipped entirely**, which silently voided
+> `skip_first_frames` (you got the *opening* frames instead).
+> **v1.0.11 fixes it** — the skip now takes effect in every combination.
 
 **The `video` socket is rebuilt from the same configuration, not passed through.**
 Downstream gets the video *after* `max_frames` / `fps` / `skip_first_frames` /
