@@ -42,8 +42,8 @@ Deleting the directory uninstalls it.
 - **Video splitting node** — `GetVideoComponentHervinai` splits a VIDEO into
   VIDEO + IMAGE + AUDIO + FPS, with `max_frames` (frame cap), `fps` (target frame
   rate) and `select_every_nth` (frame stride) controls. Frames come out as a
-  **single batch** so downstream sees them all at once, and the VIDEO socket passes
-  the original object through so the sound track and preview survive
+  **single batch** so downstream sees them all at once, and the VIDEO socket is
+  rebuilt from the same configuration with the sound track kept
 
 ---
 
@@ -71,8 +71,8 @@ Just type `Hervinai` in the node search box.
 > them. See the "Multi-image aggregation" section below.
 >
 > `GetVideoComponentHervinai` is a **video splitting** node: one `VIDEO` in,
-> `VIDEO` (passed through unchanged) + `IMAGE` (the extracted frames) + `AUDIO`
-> (the sound track) + `FLOAT` (the effective frame rate) out. Core's
+> `VIDEO` (rebuilt from the same configuration) + `IMAGE` (the extracted frames) +
+> `AUDIO` (the sound track) + `FLOAT` (the effective frame rate) out. Core's
 > `Get Video Components` can only decode every frame at once; this node adds a frame
 > cap, a target frame rate and a frame stride. See the "Video splitting" section below.
 
@@ -454,7 +454,7 @@ This node adds all three:
 
 | Output | Type | Description |
 |---|---|---|
-| `video` | `VIDEO` | The **original video object, passed through unchanged** — sound track and canvas preview survive |
+| `video` | `VIDEO` | The video **rebuilt from the same configuration** — its frame count and frame rate match `images`, sound track kept |
 | `images` | `IMAGE` (**single batch**) | The extracted frames, `[N,H,W,C]`, so downstream sees them all at once |
 | `audio` | `AUDIO` | The sound track inside the extraction window; `None` if the video has no audio |
 | `fps` | `FLOAT` | The **effective frame rate** of the extracted frames, so downstream can keep the original speed |
@@ -486,19 +486,29 @@ is far faster than seeking frame by frame.
 > decode window is `10 × 3 / 30 = 1` second — only 30 frames get decoded, instead of
 > decoding the whole clip and dropping 95% of it.
 
-**The `video` socket is a passthrough, not a rebuild.** Rebuilding the video means
-re-encoding, which **drops the original sound track**, and the canvas preview would
-need re-encoding too (no preview if that fails) — far more cost than benefit.
-So the frame parameters only affect the `images` / `audio` outputs.
+**The `video` socket is rebuilt from the same configuration, not passed through.**
+Downstream gets the video *after* `max_frames` / `fps` / `select_every_nth` were
+applied — its frame count and frame rate match `images` **exactly**.
 
-> So `video` and `images` describe the same video, but the **frames may not line up
-> one to one**: `video` is the original, `images` is the frame sequence after the
-> parameters above. Use core's `Get Video Components` when you need them identical.
+The rebuild uses core's `InputImpl.VideoFromComponents` — the same class core's
+`Create Video` node uses.
+
+> **The sound track is kept.** `VideoComponents` carries an `audio` field, and core's
+> `save_to()` really does encode the sound track into the output file (AAC; Opus
+> resampled to 48kHz for the WEBM container).
+
+> **The rebuild is lazy.** `VideoFromComponents.__init__` only stores the tensors; the
+> actual encoding happens when a downstream node calls `save_to()` (e.g. `Save Video`).
+> This node never encodes by itself, so it costs no extra time and produces no
+> temporary files.
+
+The source video's bit depth and colour space are preserved (`bit_depth` /
+`color_space` / `chroma_subsampling`) so HDR isn't treated as sRGB.
 
 **No error on empty input.** When `video` is unconnected, or the upstream output is
 `None`, all four outputs — `video` / `images` / `audio` / `fps` — output `None`.
-A failed extraction degrades the same way: `images` outputs `None` while `video` is
-still passed through (**nothing you connect gets silently dropped**).
+A failed extraction degrades the same way: `images` outputs `None`, and so does
+`video` (no frames means nothing to rebuild from).
 
 **`images` is a single batch, not a list.** Like `BatchImagesEmptyHervinai`, every
 output socket here is single-valued. A list output makes ComfyUI map over the items

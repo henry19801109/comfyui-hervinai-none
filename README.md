@@ -39,7 +39,7 @@
 - **视频拆分节点**：`GetVideoComponentHervinai` 把 VIDEO 拆成
   VIDEO + IMAGE + AUDIO + FPS，可配 `max_frames`（最多多少帧）、
   `fps`（目标帧率）、`select_every_nth`（隔几帧取一帧），
-  帧是**单一批次**下游一次收全，VIDEO 原样透传保留音轨与预览
+  帧是**单一批次**下游一次收全，VIDEO 按同一配置重建、音轨保留
 
 ---
 
@@ -65,7 +65,7 @@
 > 详见下面「多图汇聚节点」一节。
 >
 > `GetVideoComponentHervinai` 是**视频拆分**节点：输入一个 `VIDEO`，
-> 输出 `VIDEO`（原样透传）+ `IMAGE`（按配置抽的帧）+ `AUDIO`（音轨）+
+> 输出 `VIDEO`（按同一配置重建）+ `IMAGE`（按配置抽的帧）+ `AUDIO`（音轨）+
 > `FLOAT`（内容帧率）。核心的 `Get Video Components` 只能一次解出全部帧，
 > 这个节点多了帧数上限、目标帧率和隔帧取三个控制。
 > 详见下面「视频拆分节点」一节。
@@ -419,7 +419,7 @@ ComfyUI/
 
 | 输出 | 类型 | 说明 |
 |---|---|---|
-| `video` | `VIDEO` | **原视频对象原样透传**，保留音轨与画布预览 |
+| `video` | `VIDEO` | **按配置重建**的视频，帧数 / 帧率与 `images` 一致，音轨保留 |
 | `images` | `IMAGE`（**单一批次**） | 按配置抽出的帧，`[N,H,W,C]`，下游一次收全部帧 |
 | `audio` | `AUDIO` | 抽取窗口内的音轨；视频没音轨时是 `None` |
 | `fps` | `FLOAT` | 抽出的帧的**内容帧率**，供下游保持原速 |
@@ -448,19 +448,27 @@ ComfyUI/
 > 比如 30fps 的视频、`max_frames=10`、`select_every_nth=3`，
 > 解码窗口是 `10 × 3 / 30 = 1` 秒——只解 30 帧，而不是解完整个视频再丢掉 95%。
 
-**`video` 口是原样透传，不按配置重建。**
-重建视频要重新编码，会**丢掉原始音轨**，画布预览也得重新编码才出得来
-（编码失败预览就没了），代价远大于收益。
-所以帧处理参数只作用于 `images` / `audio` 两路。
+**`video` 口是按配置重建的，不是原样透传。**
+下游拿到的视频就是"按 `max_frames` / `fps` / `select_every_nth` 配置后的视频"——
+它的帧数、帧率与 `images` **完全一致**。
 
-> 所以 `video` 和 `images` 描述的是同一个视频，但**帧可能不是一一对应**：
-> `video` 是原视频，`images` 是按上面参数处理过的帧序列。
-> 需要"两者完全一致"时，用核心的 `Get Video Components` 节点。
+重建用的是核心的 `InputImpl.VideoFromComponents`（核心 `Create Video`
+节点用的就是同一个类）。
+
+> **不会丢声音。** `VideoComponents` 带 `audio` 字段，核心 `save_to()` 里
+> 真的会把音轨编码进输出文件（AAC；WEBM 容器下是 Opus 并重采样到 48kHz）。
+
+> **重建是懒的。** `VideoFromComponents.__init__` 只存张量，真正编码发生在
+> 下游调用 `save_to()` 时（比如 `Save Video` 节点）。本节点自己不编码，
+> 所以不占额外时间、也不产生临时文件。
+
+重建后保留源视频的位深与色彩空间（`bit_depth` / `color_space` /
+`chroma_subsampling`），避免 HDR 被当成 sRGB 处理。
 
 **空输入不出错。** `video` 没接、或者上游输出是 `None` 时，
 `video` / `images` / `audio` / `fps` **全部输出 `None`**。
 抽帧失败（视频损坏等）也是降级：`images` 输出 `None`，
-`video` 仍然原样透传（**接了的东西不会被悄悄丢掉**）。
+`video` 也输出 `None`（没有帧就没法重建）。
 
 **`images` 是单个批次，不是列表。**
 和 `BatchImagesEmptyHervinai` 一样，本节点所有输出口都是单值输出。

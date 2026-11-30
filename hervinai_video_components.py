@@ -13,7 +13,7 @@ GetVideoComponentHervinai —— 视频拆分成 VIDEO + IMAGE（空输入安全
 =====================  ======  ==========================================
 端口                   类型    说明
 =====================  ======  ==========================================
-``video``              VIDEO   原始视频对象，**原样透传**（保留音轨与预览）
+``video``              VIDEO   **按配置重建**的视频（帧数 / 帧率与 ``images`` 一致）
 ``images``             IMAGE   按配置抽出的帧，**单个批次** ``[N,H,W,C]``
 ``audio``              AUDIO   抽取窗口内的音轨（视频没音轨时是 ``None``）
 ``fps``                FLOAT   抽出的帧的**内容帧率**，供下游保持原速
@@ -57,16 +57,23 @@ GetVideoComponentHervinai —— 视频拆分成 VIDEO + IMAGE（空输入安全
 裁短，只解出需要的部分——连续窗口对视频编码最友好（顺序解码），
 比逐帧随机 seek 快得多。
 
-视频那一路为什么是**原样透传**而不是按配置重建
-------------------------------------------------
-重建视频要重新编码，会**丢掉原始音轨**，画布预览也得重新编码才出得来
-（编码失败预览就没了）。代价远大于收益。
-所以帧处理参数只作用于 ``images`` / ``audio`` 两路，
-``video`` 保持原视频对象不变——这与本包 ``LoadVideoHervinai``
-已经确立的策略一致（见 topics/06）。
+视频那一路是**按配置重建**的
+------------------------------
+``video`` 输出**不再原样透传**，而是用抽出来的帧重新构造一个 VIDEO 对象，
+所以它的帧数、帧率与 ``images`` **完全一致**——
+下游拿到的视频就是"按 max_frames / fps / select_every_nth 配置后的视频"。
 
-需要"VIDEO 与 IMAGE 逐帧完全一致"时，用核心的
-``Get Video Components`` 节点拆 VIDEO。
+用核心的 ``InputImpl.VideoFromComponents`` 重建（核心 ``Create Video``
+节点用的是同一个类）。它**不会丢声音**：``VideoComponents`` dataclass
+带 ``audio`` 字段，``save_to()`` 里真的会把音轨编码进输出文件
+（AAC；WEBM 容器下是 Opus 并重采样到 48kHz）。
+
+重建是**懒**的：``VideoFromComponents.__init__`` 只存张量，
+真正编码发生在下游调用 ``save_to()`` 时（比如 ``Save Video`` 节点），
+本节点自己不编码，所以不占额外时间、也不产生临时文件。
+
+重建后保留源视频的位深与色彩空间（``bit_depth`` / ``color_space`` /
+``chroma_subsampling``），避免 HDR 被当成 sRGB 处理。
 
 空输入 / 空输出
 ---------------
@@ -75,7 +82,7 @@ GetVideoComponentHervinai —— 视频拆分成 VIDEO + IMAGE（空输入安全
 这正是本包存在的意义：没有素材的支路直接断开，而不是中断整条流水线。
 
 抽帧失败（视频损坏等）时也是降级而不是崩溃：
-``images`` 输出 ``None``，``video`` 仍然原样透传。
+``images`` 输出 ``None``，``video`` 也输出 ``None``（没有帧就没法重建）。
 
 实现风格
 --------
@@ -93,6 +100,7 @@ V1 写法（``INPUT_TYPES`` + 实例方法 ``run``），**不继承核心类**�
 """
 
 import logging
+from fractions import Fraction
 
 logger = logging.getLogger("hervinai-none")
 LOG_TAG = "[hervinai-none]"
@@ -251,8 +259,76 @@ def _degraded_extract(video, max_frames: int, select_every_nth: int, fps: float)
     return (images, audio)
 
 
+def _build_video(images, frame_rate, source_video, audio):
+    """用抽出来的帧重建一个 VIDEO 对象。
+
+    用核心的 ``InputImpl.VideoFromComponents``——核心 ``Create Video``
+    节点用的就是同一个类。
+
+    **不丢声音**：``VideoComponents`` dataclass 带 ``audio`` 字段，
+    核心 ``save_to()`` 里真的会把音轨编码进输出文件
+    （AAC；WEBM 容器下是 Opus 并重采样到 48kHz）。
+
+    **重建是懒的**：``__init__`` 只存张量，真正编码发生在下游调用
+    ``save_to()`` 时（比如 ``Save Video`` 节点）。本节点自己不编码，
+    所以不占额外时间、也不产生临时文件。
+
+    保留源视频的位深与色彩空间，避免 HDR 被当成 sRGB 处理。
+
+    返回重建好的 VIDEO 对象；失败返回 ``None``。
+    """
+    if images is None:
+        return None
+
+    try:
+        from comfy_api.latest import InputImpl, Types
+    except Exception as exc:
+        logger.warning("%s 无法导入 VideoFromComponents：%s", LOG_TAG, exc)
+        return None
+
+    try:
+        fps = Fraction(float(frame_rate)) if frame_rate else Fraction(1)
+    except Exception:
+        fps = Fraction(1)
+
+    # 尽量保留源视频的位深与色彩空间
+    bit_depth = 8
+    color_space = "sRGB"
+    chroma_subsampling = None
+    if source_video is not None:
+        for getter, setter in (
+            ("get_bit_depth", "bit_depth"),
+            ("get_color_space", "color_space"),
+            ("get_chroma_subsampling", "chroma_subsampling"),
+        ):
+            try:
+                value = getattr(source_video, getter, None)
+                if callable(value):
+                    value = value()
+                if value is not None:
+                    if setter == "bit_depth":
+                        bit_depth = int(value)
+                    elif setter == "color_space":
+                        color_space = str(value)
+                    else:
+                        chroma_subsampling = value
+            except Exception:
+                pass
+
+    try:
+        return InputImpl.VideoFromComponents(
+            Types.VideoComponents(images=images, frame_rate=fps, audio=audio),
+            bit_depth=bit_depth,
+            color_space=color_space,
+            chroma_subsampling=chroma_subsampling,
+        )
+    except Exception as exc:
+        logger.warning("%s 重建 VIDEO 失败：%s", LOG_TAG, exc)
+        return None
+
+
 class GetVideoComponentHervinai:
-    """视频拆分：VIDEO 进，VIDEO + IMAGE 出，空输入不出错。"""
+    """视频拆分：VIDEO 进，VIDEO + IMAGE + AUDIO + FPS 出，空输入不出错。"""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -288,7 +364,7 @@ class GetVideoComponentHervinai:
         }
 
     RETURN_TYPES = (
-        "VIDEO",   # video             原视频对象透传
+        "VIDEO",   # video             按配置重建的视频
         "IMAGE",   # images            单一批次 [N,H,W,C]
         "AUDIO",   # audio             抽取窗口内的音轨
         "FLOAT",   # fps               内容帧率 = fps / select_every_nth
@@ -312,7 +388,8 @@ class GetVideoComponentHervinai:
         "按 max_frames（最多多少帧，默认 30）、fps（目标帧率，默认 24）、"
         "select_every_nth（隔几帧取一帧，默认 1）配置抽帧；"
         "images 是单个批次，下游一次收全部帧；"
-        "video 原样透传保留音轨与预览；空输入全部输出 None。"
+        "video 按同一配置重建（帧数/帧率与 images 一致，音轨保留）；"
+        "空输入全部输出 None。"
     )
 
     @classmethod
@@ -388,14 +465,21 @@ class GetVideoComponentHervinai:
         base_rate = fps if resampled else src_fps
         out_fps = (base_rate / select_every_nth) if base_rate > 0 else None
 
+        # ---- video：按配置重建 ----
+        #
+        # 不再原样透传：用抽出来的帧重新构造 VIDEO，帧数 / 帧率与
+        # images 完全一致，下游拿到的就是"配置后的视频"。
+        # 音轨一起带上（VideoComponents 带 audio 字段，不丢声音）。
+        out_video = _build_video(images, out_fps, video, audio)
+
         # ⚠ 返回顺序必须与 RETURN_TYPES / RETURN_NAMES **严格一致**：
         #   0 video  1 images  2 audio  3 fps
         # 前端按槽位下标取返回值，顺序错了会张冠李戴。
         return (
-            video,     # video  原视频对象原样透传
-            images,    # images 单一批次
-            audio,     # audio  抽取窗口内的音轨
-            out_fps,   # fps    内容帧率
+            out_video,  # video  按配置重建的视频
+            images,     # images 单一批次
+            audio,      # audio  抽取窗口内的音轨
+            out_fps,    # fps    内容帧率
         )
 
 
