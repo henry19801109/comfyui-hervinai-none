@@ -49,12 +49,47 @@ comfyui-hervinai-none
 """
 
 import copy
+import importlib.util
 import logging
 import os
 
 import folder_paths
 
 logger = logging.getLogger("hervinai-none")
+
+# 帧缩放工具（与 GetVideoComponentHervinai 共用同一份实现）。
+# 放在独立文件里是因为那个文件**零重依赖**——
+# 本模块顶层要 import folder_paths，让另一个节点依赖它才能缩放不合理。
+#
+# 三种方式依次试（跟 GetVideoComponentHervinai 那边完全一致）：
+#   1. 相对导入（作为包加载）
+#   2. 绝对导入（包目录在 sys.path 里）
+#   3. 按文件路径加载（离线测试用 spec_from_file_location 直接加载本文件）
+_frame_utils = None
+try:
+    from . import hervinai_frame_utils as _frame_utils
+except Exception:
+    try:
+        import hervinai_frame_utils as _frame_utils
+    except Exception:
+        try:
+            _path = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "hervinai_frame_utils.py",
+            )
+            _spec = importlib.util.spec_from_file_location(
+                "hervinai_frame_utils_standalone", _path
+            )
+            _frame_utils = importlib.util.module_from_spec(_spec)
+            _spec.loader.exec_module(_frame_utils)
+        except Exception as _exc:
+            logger.warning(
+                "[hervinai-none] 无法导入帧缩放工具，缩放功能不可用：%s", _exc,
+            )
+
+if _frame_utils is not None:
+    _target_size = _frame_utils.target_size
+    scale_frames = _frame_utils.scale_frames
 
 CATEGORY = "hervinai-none"
 
@@ -814,36 +849,6 @@ def _extract_video_images(video, max_frames: int, skip_first_frames: int = 0,
 # 帧率升高时则只能重复已有帧（源视频里根本没有那么多帧）。
 
 
-def _target_size(width, height, custom_width, custom_height):
-    """按 VHS 的语义算出目标尺寸。
-
-    返回 ``(width, height)``；``(0, 0)`` 表示不用缩放。
-    """
-    custom_width = int(custom_width or 0)
-    custom_height = int(custom_height or 0)
-
-    if custom_width <= 0 and custom_height <= 0:
-        return (0, 0)
-    if width <= 0 or height <= 0:
-        return (0, 0)
-
-    if custom_height <= 0:
-        # 只给了宽度 → 高度按原比例
-        new_w = custom_width
-        new_h = int(round(height * (custom_width / width)))
-    elif custom_width <= 0:
-        # 只给了高度 → 宽度按原比例
-        new_h = custom_height
-        new_w = int(round(width * (custom_height / height)))
-    else:
-        new_w = custom_width
-        new_h = custom_height
-
-    new_w = max(1, int(new_w))
-    new_h = max(1, int(new_h))
-    return (new_w, new_h)
-
-
 def _resample_frames_by_rate(images, src_fps, target_fps, target_count=None):
     """按目标帧率重采样帧序列。
 
@@ -893,38 +898,16 @@ def _resample_frames_by_rate(images, src_fps, target_fps, target_count=None):
 def _scale_frames(images, width, height):
     """把帧序列缩放到指定尺寸。
 
+    实现放在 ``hervinai_frame_utils``（共享模块），这里只是转发——
+    让 ``LoadVideoHervinai`` 和 ``GetVideoComponentHervinai`` 用的是
+    **同一份**代码，两个节点的缩放结果必然一致。
+
     用 torch 的 interpolate（bicubic），与核心 ImageScale 用的
     ``common_upscale`` 走同一套 PyTorch 算子，结果一致。
     """
-    if not width or not height:
+    if _frame_utils is None:
         return images
-    if images is None:
-        return None
-
-    try:
-        import torch
-    except Exception:
-        return images
-
-    try:
-        n, h, w, c = images.shape
-    except Exception:
-        return images
-
-    if h == height and w == width:
-        return images
-
-    try:
-        # [N,H,W,C] → [N,C,H,W]
-        x = images.permute(0, 3, 1, 2).contiguous()
-        x = torch.nn.functional.interpolate(
-            x, size=(height, width), mode="bicubic", align_corners=False
-        )
-        # → [N,H,W,C]
-        return x.permute(0, 2, 3, 1).contiguous()
-    except Exception as exc:
-        logger.warning("%s 缩放帧失败（%s），保持原尺寸。", LOG_TAG, exc)
-        return images
+    return _frame_utils.scale_frames(images, width, height)
 
 
 def _collect_frame_options(kwargs):

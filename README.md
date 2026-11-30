@@ -39,7 +39,8 @@
 - **视频拆分节点**：`GetVideoComponentHervinai` 把 VIDEO 拆成
   VIDEO + IMAGE + AUDIO + FPS，可配 `max_frames`（最多多少帧）、
   `fps`（目标帧率）、`select_every_nth`（隔几帧取一帧）、
-  `skip_first_frames`（跳过开头多少帧），
+  `skip_first_frames`（跳过开头多少帧）、
+  `custom_width` / `custom_height`（输出尺寸，只填一个时另一个按比例算），
   帧是**单一批次**下游一次收全，VIDEO 按同一配置重建、**不带音轨**
 
 ---
@@ -402,7 +403,7 @@ ComfyUI/
 就是 300 帧 × 24MB ≈ **7.4 GB**，几乎必爆内存，而且没有帧率控制、
 也没有隔帧取、也不能跳过开头。
 
-本节点补上这四个控制：
+本节点补上这六个控制：
 
 | 参数 | 默认 | 含义 |
 |---|---|---|
@@ -410,16 +411,38 @@ ComfyUI/
 | `fps` | `24` | 目标帧率。`0` = 保持源帧率；其它值 = 重采样到这个帧率 |
 | `select_every_nth` | `1` | 隔几帧取一帧。`1` = 全取 |
 | `skip_first_frames` | `0` | **跳过开头的帧数**（从第 N 帧开始取） |
+| `custom_width` | `0` | 目标宽度。`0` = 保持原始宽度 |
+| `custom_height` | `0` | 目标高度。`0` = 保持原始高度 |
 
-> ⚠️ `skip_first_frames` **故意放在最后一个**。
+> ⚠️ **后加的参数一律放在最后**（`skip_first_frames` → `custom_width` →
+> `custom_height`）。
 > ComfyUI 的 `widgets_values` 是按**位置**读的数组，把新参数插在中间会让
 > **老工作流**里存的 `select_every_nth` 被误读成 `skip_first_frames`，
 > 而隔帧取悄悄变回默认值 1——行为直接变了。放最后则老工作流读不到它，
-> 保持默认 0，行为跟升级前完全一样。
+> 保持默认值，行为跟升级前完全一样。
 
 > ⚠️ `skip_first_frames` 是**跳开头**，不是跳结尾。
 > 设成 100 就是**丢掉最前面的 100 帧**，从第 101 帧开始取。
 > 跳过的帧数超过视频长度 → 抽不出帧 → 四路全输出 `None`。
+
+**缩放（`custom_width` / `custom_height`）**
+
+跟 `Load Video Hervinai` 上的同名参数是**同一套实现**
+（同一个 `hervinai_frame_utils` 模块），语义与 VHS 对齐：
+
+| 填法 | 结果 |
+|---|---|
+| 两个都不填（都是 0） | **不缩放**，保持原始尺寸 |
+| 只填 `custom_width` | 高度按**原比例**算（如 1920×1080 → 480×**270**） |
+| 只填 `custom_height` | 宽度按**原比例**算 |
+| 两个都填 | **强制拉伸**到指定尺寸 |
+
+- **帧数不变**，只改空间尺寸；
+- 缩放**在抽帧之后**做，所以 `images` 口和 `video` 口的尺寸**完全一致**；
+- 音轨与分辨率无关，**不受影响**；
+- **不做 8 像素对齐**（VHS 会做，为了编码器兼容）——所以算出来的高度
+  可能是**奇数**（如源 1003×567 → 480×271），喂给 yuv420p 编码器会报错。
+  需要偶数尺寸就把两个都填上（两个都填 = 拉伸）。
 
 **输入**
 
@@ -431,7 +454,7 @@ ComfyUI/
 
 | 输出 | 类型 | 说明 |
 |---|---|---|
-| `video` | `VIDEO` | **按配置重建**的视频，帧数 / 帧率与 `images` 一致，**不带音轨** |
+| `video` | `VIDEO` | **按配置重建**的视频，帧数 / 帧率 / 尺寸与 `images` 一致，**不带音轨** |
 | `images` | `IMAGE`（**单一批次**） | 按配置抽出的帧，`[N,H,W,C]`，下游一次收全部帧 |
 | `audio` | `AUDIO` | 抽取窗口内的音轨；视频没音轨时是 `None` |
 | `fps` | `FLOAT` | 抽出的帧的**内容帧率**，供下游保持原速 |
@@ -444,10 +467,11 @@ ComfyUI/
 > 注意 `fps=0` 时（保持源帧率），`fps` 口给的是**源帧率**，
 > 不是 0。这样下游拿到的永远是一个真实可用的帧率。
 
-**处理顺序是「跳过开头 → 重采样帧率 → 隔帧取 → 帧数封顶」。**
+**处理顺序是「跳过开头 → 重采样帧率 → 隔帧取 → 帧数封顶 → 缩放」。**
 帧率重采样放在隔帧取**之前**，跟 VHS 的 `fps=` 滤镜位置一样——
 两者的顺序换了结果就不一样（先隔帧再重采样，丢帧的模式会变）。
 `skip_first_frames` 在最前面：先跳过开头，再按剩余时长重采样。
+缩放放在**最后**：缩的是已经抽好的那批帧，帧数已经定了。
 
 **取帧路径与核心 `Get Video Components` 完全一致。**
 核心那个节点走的是 `video.get_components().images`，本节点走**同一条**，
@@ -470,8 +494,8 @@ ComfyUI/
 
 **`video` 口是按配置重建的，不是原样透传。**
 下游拿到的视频就是"按 `max_frames` / `fps` / `skip_first_frames` /
-`select_every_nth` 配置后的视频"——
-它的帧数、帧率与 `images` **完全一致**。
+`select_every_nth` / `custom_width` / `custom_height` 配置后的视频"——
+它的帧数、帧率、**尺寸**与 `images` **完全一致**。
 
 重建用的是核心的 `InputImpl.VideoFromComponents`（核心 `Create Video`
 节点用的就是同一个类）。
@@ -841,6 +865,7 @@ if (!isImageUploadInput(n)) throw Error('Image upload widget requires imageInput
 | `hervinai_none_nodes.py` | 后端节点实现（前三个加载节点，V1 / V3 双路径） |
 | `hervinai_batch_images.py` | 第四个节点 `BatchImagesEmptyHervinai`（多图汇聚，V1，独立文件） |
 | `hervinai_video_components.py` | 第五个节点 `GetVideoComponentHervinai`（视频拆分，V1，独立文件） |
+| `hervinai_frame_utils.py` | 帧缩放工具（`LoadVideoHervinai` 与 `GetVideoComponentHervinai` **共用同一份**实现，零重依赖） |
 | `web/hervinai_none.js` | 前端补丁：默认空值 + 音频播放器补齐 + 多图插槽自动增长 |
 | `requirements.txt` | 无额外依赖，留空 |
 | `README.md` | 本文档（中文） |

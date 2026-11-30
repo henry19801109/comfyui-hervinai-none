@@ -41,10 +41,11 @@ Deleting the directory uninstalls it.
   empty-input safety
 - **Video splitting node** — `GetVideoComponentHervinai` splits a VIDEO into
   VIDEO + IMAGE + AUDIO + FPS, with `max_frames` (frame cap), `fps` (target frame
-  rate), `select_every_nth` (frame stride) and `skip_first_frames` (skip the opening
-  frames) controls. Frames come out as a **single batch** so downstream sees them all
-  at once, and the VIDEO socket is rebuilt from the same configuration **without a
-  sound track**
+  rate), `select_every_nth` (frame stride), `skip_first_frames` (skip the opening
+  frames) and `custom_width` / `custom_height` (output size — fill one and the other
+  follows the aspect ratio) controls. Frames come out as a **single batch** so
+  downstream sees them all at once, and the VIDEO socket is rebuilt from the same
+  configuration **without a sound track**
 
 ---
 
@@ -108,6 +109,7 @@ ComfyUI/
         ├── hervinai_none_nodes.py
         ├── hervinai_batch_images.py
         ├── hervinai_video_components.py
+        ├── hervinai_frame_utils.py
         ├── requirements.txt
         ├── web/
         │   └── hervinai_none.js
@@ -439,7 +441,7 @@ Core's node can only decode **every** frame at once — a 10-second 30fps 1080p 
 is 300 frames × 24MB ≈ **7.4 GB**, which will blow up memory, and it offers neither
 frame rate control nor a frame stride, nor any way to skip the opening frames.
 
-This node adds all four:
+This node adds all six:
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -447,18 +449,43 @@ This node adds all four:
 | `fps` | `24` | Target frame rate. `0` = keep the source rate; anything else resamples to it |
 | `select_every_nth` | `1` | Frame stride. `1` = take every frame |
 | `skip_first_frames` | `0` | **How many opening frames to skip** (start from frame N) |
+| `custom_width` | `0` | Target width. `0` = keep the original width |
+| `custom_height` | `0` | Target height. `0` = keep the original height |
 
-> ⚠️ `skip_first_frames` is **deliberately last**.
+> ⚠️ **Newly added parameters always go last** (`skip_first_frames` →
+> `custom_width` → `custom_height`).
 > ComfyUI reads `widgets_values` as a **positional** array, so putting a new
 > parameter in the middle would make **older workflows** read their saved
 > `select_every_nth` as `skip_first_frames`, while the stride silently falls
 > back to the default 1 — the behaviour changes under you. Last, older
-> workflows simply don't supply it, it stays at 0, and nothing changes.
+> workflows simply don't supply it, it stays at its default, and nothing changes.
 
 > ⚠️ `skip_first_frames` skips the **head**, not the tail.
 > Setting it to 100 **drops the first 100 frames** and starts from frame 101.
 > If the skip exceeds the video length, no frames can be extracted and all four
 > outputs are `None`.
+
+**Scaling (`custom_width` / `custom_height`)**
+
+These are the **same implementation** as the identically named parameters on
+`Load Video Hervinai` (one shared `hervinai_frame_utils` module), and follow
+VHS semantics:
+
+| What you fill | Result |
+|---|---|
+| Neither (both 0) | **No scaling** — the original size is kept |
+| Only `custom_width` | The height is computed from the **original aspect ratio** (1920×1080 → 480×**270**) |
+| Only `custom_height` | The width is computed from the original aspect ratio |
+| Both | **Stretched** to exactly that size |
+
+- The **frame count does not change** — only the spatial dimensions;
+- Scaling runs **after** extraction, so the `images` and `video` outputs have
+  **identical** dimensions;
+- The sound track is unaffected (resolution has nothing to do with audio);
+- **No 8-pixel alignment** (VHS does it for encoder compatibility) — so the
+  computed height may be **odd** (e.g. a 1003×567 source → 480×271), which
+  yuv420p encoders reject. Fill both dimensions if you need even numbers
+  (filling both means stretching).
 
 **Input**
 
@@ -470,7 +497,7 @@ This node adds all four:
 
 | Output | Type | Description |
 |---|---|---|
-| `video` | `VIDEO` | The video **rebuilt from the same configuration** — its frame count and frame rate match `images`, **no sound track** |
+| `video` | `VIDEO` | The video **rebuilt from the same configuration** — its frame count, frame rate and dimensions match `images`, **no sound track** |
 | `images` | `IMAGE` (**single batch**) | The extracted frames, `[N,H,W,C]`, so downstream sees them all at once |
 | `audio` | `AUDIO` | The sound track inside the extraction window; `None` if the video has no audio |
 | `fps` | `FLOAT` | The **effective frame rate** of the extracted frames, so downstream can keep the original speed |
@@ -483,9 +510,11 @@ The `fps` output carries exactly that value; wire it into the fps of a downstrea
 > Note that with `fps=0` (keep the source rate) the `fps` output carries the
 > **source** frame rate, not 0. Downstream always gets a usable number.
 
-**The processing order is "skip the opening frames → resample frame rate → frame stride → frame cap".**
+**The processing order is "skip the opening frames → resample frame rate → frame stride → frame cap → scale".**
 Rate resampling happens *before* the stride, matching VHS's `fps=` filter — swap
 the two and the pattern of dropped frames changes.
+Scaling runs **last**: it resizes the frames that were already extracted, by
+which point the frame count is settled.
 
 **The frame extraction path is identical to core's `Get Video Components`.**
 Core's node goes through `video.get_components().images`, and so does this node, so
@@ -513,8 +542,8 @@ is far faster than seeking frame by frame.
 
 **The `video` socket is rebuilt from the same configuration, not passed through.**
 Downstream gets the video *after* `max_frames` / `fps` / `skip_first_frames` /
-`select_every_nth` were applied — its frame count and frame rate match `images`
-**exactly**.
+`select_every_nth` / `custom_width` / `custom_height` were applied — its frame
+count, frame rate and dimensions match `images` **exactly**.
 
 The rebuild uses core's `InputImpl.VideoFromComponents` — the same class core's
 `Create Video` node uses.
@@ -918,6 +947,7 @@ which reads as "frontend patch loaded: LoadVideoHervinai".
 | `hervinai_none_nodes.py` | Backend node implementation (the first three loaders, V1 / V3 dual path) |
 | `hervinai_batch_images.py` | The fourth node `BatchImagesEmptyHervinai` (multi-image aggregation, V1, standalone file) |
 | `hervinai_video_components.py` | The fifth node `GetVideoComponentHervinai` (video splitting, V1, standalone file) |
+| `hervinai_frame_utils.py` | Frame scaling helpers — **one shared implementation** for `LoadVideoHervinai` and `GetVideoComponentHervinai` (no heavy dependencies) |
 | `web/hervinai_none.js` | Frontend patch: empty default value + audio player + auto-growing image slots |
 | `requirements.txt` | No extra dependencies, intentionally empty |
 | `README.md` | The Chinese documentation |

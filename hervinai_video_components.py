@@ -21,10 +21,10 @@ GetVideoComponentHervinai —— 视频拆分成 VIDEO + IMAGE（空输入安全
 
 核心的官方节点 ``GetVideoComponents`` 只能一次性解出**全部**帧
 （10 秒 30fps 的 1080p 视频 = 300 帧 × 24MB ≈ 7.4 GB），
-既没有帧数上限，也没有帧率控制、也没有隔帧取、也不能跳过开头。
-本节点补上这四个控制。
+既没有帧数上限，也没有帧率控制、也没有隔帧取、也不能跳过开头、
+也不能改输出尺寸。本节点补上这六个控制。
 
-四个配置参数
+六个配置参数
 ------------
 =====================  ======  ==========================================
 参数                   默认    含义
@@ -33,19 +33,36 @@ GetVideoComponentHervinai —— 视频拆分成 VIDEO + IMAGE（空输入安全
 ``fps``                24      目标帧率。``0`` = 保持源帧率；其它值 = 重采样
 ``select_every_nth``   1       隔几帧取一帧。``1`` = 全取
 ``skip_first_frames``  0       跳过开头的帧数
+``custom_width``       0       目标宽度。``0`` = 保持原始宽度
+``custom_height``      0       目标高度。``0`` = 保持原始高度
 =====================  ======  ==========================================
 
 .. note::
 
-   ``skip_first_frames`` 放在**最后一个**是有意的：
+   ``skip_first_frames`` / ``custom_width`` / ``custom_height``
+   放在**最后**是有意的：
    ComfyUI 的 ``widgets_values`` 是按**位置**读的数组，
    插在中间会让老工作流里存的 ``select_every_nth`` 被当成
    ``skip_first_frames``，而隔帧取悄悄变回默认值 1——
-   行为直接变了。放最后则老工作流读不到它，保持默认 0。
+   行为直接变了。放最后则老工作流读不到它们，保持默认值。
+
+缩放（custom_width / custom_height）
+------------------------------------
+与本包 ``LoadVideoHervinai`` 的缩放参数**完全同一套实现**
+（同一个 ``hervinai_frame_utils`` 模块），语义与 VHS 对齐：
+
+- 两个都不填 → 不缩放；
+- 只填 ``custom_width`` → 高度按**原比例**算；
+- 只填 ``custom_height`` → 宽度按**原比例**算；
+- 两个都填 → 强制拉伸。
+
+缩放**在抽帧之后、重建视频之前**做，所以 ``images`` 口和
+``video`` 口的尺寸**完全一致**。**帧数不变**，只改空间尺寸；
+音轨与分辨率无关，不受影响。
 
 处理顺序与 VHS / 本包 ``LoadVideoHervinai`` 完全一致::
 
-    跳过开头 → 重采样帧率 → 隔帧取 → 帧数封顶
+    跳过开头 → 重采样帧率 → 隔帧取 → 帧数封顶 → 缩放
 
 帧率重采样放在隔帧取**之前**（VHS 的 ``fps=`` 滤镜就在
 ``select_every_nth`` 之前），两者的顺序换了结果就不一样。
@@ -69,8 +86,9 @@ GetVideoComponentHervinai —— 视频拆分成 VIDEO + IMAGE（空输入安全
 视频那一路是**按配置重建**的
 ------------------------------
 ``video`` 输出**不再原样透传**，而是用抽出来的帧重新构造一个 VIDEO 对象，
-所以它的帧数、帧率与 ``images`` **完全一致**——
-下游拿到的视频就是"按 max_frames / fps / select_every_nth 配置后的视频"。
+所以它的帧数、帧率、**尺寸**与 ``images`` **完全一致**——
+下游拿到的视频就是"按 max_frames / fps / select_every_nth /
+custom_width / custom_height 配置后的视频"。
 
 用核心的 ``InputImpl.VideoFromComponents`` 重建（核心 ``Create Video``
 节点用的是同一个类）。
@@ -110,7 +128,9 @@ V1 写法（``INPUT_TYPES`` + 实例方法 ``run``），**不继承核心类**�
 ``video.get_components()``）而不是整个挂掉。
 """
 
+import importlib.util
 import logging
+import os
 from fractions import Fraction
 
 logger = logging.getLogger("hervinai-none")
@@ -121,6 +141,63 @@ _DEFAULT_MAX_FRAMES = 30
 _DEFAULT_FPS = 24.0
 _DEFAULT_SKIP_FIRST_FRAMES = 0
 _DEFAULT_SELECT_EVERY_NTH = 1
+_DEFAULT_CUSTOM_WIDTH = 0
+_DEFAULT_CUSTOM_HEIGHT = 0
+
+
+def _import_frame_utils():
+    """导入帧缩放工具，返回 ``(target_size, scale_frames)``。
+
+    与抽帧流水线同一个套路——**三种方式依次试**：
+
+    1. ``from .hervinai_frame_utils import ...``——正常情况（作为包加载）；
+    2. ``from hervinai_frame_utils import ...``——被当成独立模块、
+       且包目录在 ``sys.path`` 里时；
+    3. **按文件路径加载**——离线测试常用
+       ``spec_from_file_location`` 直接加载本文件，
+       这时既没有 parent package、``sys.path`` 里也没有包目录，
+       前两种都会失败。
+
+    第 3 种是兜底，保证**任何加载方式下缩放功能都可用**。
+
+    全都失败时返回 ``(None, None)``，调用方降级成"不缩放"，
+    不让整个节点挂掉。
+    """
+    try:
+        from .hervinai_frame_utils import target_size, scale_frames
+        return (target_size, scale_frames)
+    except Exception:
+        pass
+
+    try:
+        from hervinai_frame_utils import target_size, scale_frames
+        return (target_size, scale_frames)
+    except Exception:
+        pass
+
+    try:
+        path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "hervinai_frame_utils.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            "hervinai_frame_utils_standalone", path
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return (mod.target_size, mod.scale_frames)
+    except Exception as exc:
+        logger.warning(
+            "%s GetVideoComponentHervinai 无法导入缩放工具，"
+            "custom_width / custom_height 将不生效：%s", LOG_TAG, exc,
+        )
+        return (None, None)
+
+
+# 帧缩放工具（与 LoadVideoHervinai 共用**同一份**实现）。
+#
+# 放在独立文件里是因为它**零重依赖**——本模块不能因为
+# "抽帧模块加载失败"就连缩放功能一起没有。
+_target_size, _scale_frames = _import_frame_utils()
 
 # 测试注入口：离线测试可以往这里塞一个抽帧函数，签名与
 # ``_extract_video_components`` 一致：
@@ -279,6 +356,50 @@ def _degraded_extract(video, max_frames: int, select_every_nth: int, fps: float,
     return (images, audio)
 
 
+def _resize_images(images, custom_width, custom_height):
+    """按 ``custom_width`` / ``custom_height`` 缩放帧序列。
+
+    语义与本包的 ``LoadVideoHervinai`` **完全一致**（同一个
+    ``hervinai_frame_utils`` 实现）：
+
+    - 两个都不填 → 不缩放；
+    - 只填宽度 → 高度按原比例算；
+    - 只填高度 → 宽度按原比例算；
+    - 两个都填 → 强制拉伸。
+
+    **帧数不变**，只改空间尺寸。缩放失败（工具不可用 / 形状不对）
+    时返回原张量，不让整个节点失败。
+    """
+    if images is None:
+        return None
+
+    if _target_size is None or _scale_frames is None:
+        return images
+
+    try:
+        h = int(images.shape[1])
+        w = int(images.shape[2])
+    except Exception:
+        return images
+
+    try:
+        tw, th = _target_size(w, h, custom_width, custom_height)
+    except Exception:
+        return images
+
+    if not tw or not th:
+        return images
+
+    try:
+        return _scale_frames(images, tw, th)
+    except Exception as exc:
+        logger.warning(
+            "%s GetVideoComponentHervinai 缩放失败（%s），保持原尺寸。",
+            LOG_TAG, exc,
+        )
+        return images
+
+
 def _build_video(images, frame_rate, source_video):
     """用抽出来的帧重建一个 VIDEO 对象。
 
@@ -393,6 +514,22 @@ class GetVideoComponentHervinai:
                     "step": 1,
                     "display": "number",
                 }),
+                # ⚠️ 同样必须放在**最后**：widgets_values 是按位置读的。
+                # 只填一个维度时另一个按原比例自动算（VHS 语义）。
+                "custom_width": ("INT", {
+                    "default": _DEFAULT_CUSTOM_WIDTH,
+                    "min": 0,
+                    "max": 16384,
+                    "step": 1,
+                    "display": "number",
+                }),
+                "custom_height": ("INT", {
+                    "default": _DEFAULT_CUSTOM_HEIGHT,
+                    "min": 0,
+                    "max": 16384,
+                    "step": 1,
+                    "display": "number",
+                }),
             },
             "optional": {
                 "video": ("VIDEO",),
@@ -424,8 +561,10 @@ class GetVideoComponentHervinai:
         "按 max_frames（最多多少帧，默认 30）、fps（目标帧率，默认 24）、"
         "skip_first_frames（跳过开头多少帧，默认 0）、"
         "select_every_nth（隔几帧取一帧，默认 1）配置抽帧；"
+        "custom_width / custom_height（默认 0 = 保持原始尺寸）"
+        "控制输出尺寸，只填一个时另一个按原比例自动算；"
         "images 是单个批次，下游一次收全部帧；"
-        "video 按同一配置重建（帧数/帧率与 images 一致，不带音轨以免时长变回原长）；"
+        "video 按同一配置重建（帧数/帧率/尺寸与 images 一致，不带音轨以免时长变回原长）；"
         "空输入全部输出 None。"
     )
 
@@ -474,7 +613,9 @@ class GetVideoComponentHervinai:
             max_frames=_DEFAULT_MAX_FRAMES,
             fps=_DEFAULT_FPS,
             skip_first_frames=_DEFAULT_SKIP_FIRST_FRAMES,
-            select_every_nth=_DEFAULT_SELECT_EVERY_NTH):
+            select_every_nth=_DEFAULT_SELECT_EVERY_NTH,
+            custom_width=_DEFAULT_CUSTOM_WIDTH,
+            custom_height=_DEFAULT_CUSTOM_HEIGHT):
         # ---- 参数归一化（用户可能填了奇怪的值）----
         max_frames = _safe_int(max_frames, _DEFAULT_MAX_FRAMES)
         if max_frames < 0:
@@ -492,6 +633,14 @@ class GetVideoComponentHervinai:
         if select_every_nth < 1:
             select_every_nth = 1
 
+        custom_width = _safe_int(custom_width, _DEFAULT_CUSTOM_WIDTH)
+        if custom_width < 0:
+            custom_width = 0
+
+        custom_height = _safe_int(custom_height, _DEFAULT_CUSTOM_HEIGHT)
+        if custom_height < 0:
+            custom_height = 0
+
         # ---- 空输入：全部输出 None，不报错 ----
         if video is None:
             return (None, None, None, None)
@@ -499,6 +648,14 @@ class GetVideoComponentHervinai:
         # ---- 抽帧 + 音轨 ----
         images, audio = self._extract(video, max_frames, select_every_nth, fps,
                                       skip_first_frames)
+
+        # ---- 缩放（在抽帧之后、重建视频之前）----
+        #
+        # 必须**先缩放再重建 video**：重建用的就是 images，
+        # 这样 video 口和 images 口的尺寸才一致。
+        #
+        # 缩放**不影响音轨**（音轨与分辨率无关）。
+        images = _resize_images(images, custom_width, custom_height)
 
         # ---- 内容帧率 ----
         #
@@ -539,7 +696,8 @@ NODE_DISPLAY_NAME_MAPPINGS = {
 
 logger.info(
     "%s GetVideoComponentHervinai 已注册（V1，VIDEO 进 VIDEO+IMAGE+AUDIO+FPS 出，"
-    "max_frames=%d / fps=%s / skip_first_frames=%d / select_every_nth=%d，全空输出 None）",
+    "max_frames=%d / fps=%s / skip_first_frames=%d / select_every_nth=%d / "
+    "custom_width=%d / custom_height=%d，全空输出 None）",
     LOG_TAG, _DEFAULT_MAX_FRAMES, _DEFAULT_FPS, _DEFAULT_SKIP_FIRST_FRAMES,
-    _DEFAULT_SELECT_EVERY_NTH,
+    _DEFAULT_SELECT_EVERY_NTH, _DEFAULT_CUSTOM_WIDTH, _DEFAULT_CUSTOM_HEIGHT,
 )
