@@ -41,16 +41,9 @@ comfyui-hervinai-none —— 帧缩放工具（共享）
 - 只填 ``custom_height`` → 宽度按**原比例**算；
 - 两个都填 → **强制拉伸**到指定尺寸。
 
-与 VHS 的两处差异（都是本包刻意做的）：
+宽高只填一个时保持宽高比（与 VHS 一致）。
 
-1. **不做 8 像素对齐**。VHS 的 ``target_size()`` 会把宽高对齐到 8 的倍数
-   （为了编码器兼容），本包不做——对齐会让用户填的 1920 变成 1920、
-   但填 1000 变成 1000 之类，容易让人困惑。
-2. **宽高只填一个时保持宽高比**（这条与 VHS 一致）。
-
-⚠️ **不做 8 对齐的副作用**：算出来的高度可能是**奇数**
-（例如源 1003×567 → 480×271），喂给 yuv420p 编码器会报错。
-需要偶数尺寸就把两个都填上（两个都填 = 拉伸）。
+⚠️ **结果宽高一定是偶数**（见下面「为什么要对齐到 2」）。
 
 另外两个模块各留了一个**下划线前缀的别名**
 （``_target_size`` / ``_scale_frames``），
@@ -62,6 +55,23 @@ import logging
 logger = logging.getLogger("hervinai-none")
 LOG_TAG = "[hervinai-none]"
 
+# 目标宽高对齐到的倍数。
+#
+# ⚠️ 必须是 **2**，不能是 8。
+#
+# 2 是 **yuv420p 的硬性要求**（chroma 采样要按 2×2 的块算，
+# 宽或高是奇数就没法编码）。核心自己也是这么算的
+# （comfy_api/latest/_input_impl/video_types.py）：
+#
+#     width_alignment  = 2 if pix_fmt.startswith(("yuv420p","yuv422p")) else 1
+#     height_alignment = 2 if pix_fmt.startswith("yuv420p") else 1
+#
+# 8 是某些 VAE / 扩散模型的下采样倍数要求，**视频编码用不上**，
+# 而且对齐到 8 会让用户填的 260 变成 264、填 1000 变成 1000（有的变有的不变），
+# 属于没必要的偏移。**只对齐到 2**。
+_ALIGNMENT = 2
+
+
 
 def target_size(width, height, custom_width, custom_height):
     """按 VHS 的语义算出目标尺寸。
@@ -72,6 +82,15 @@ def target_size(width, height, custom_width, custom_height):
     - 只给宽度 → 高度 = ``round(height * custom_width / width)``
     - 只给高度 → 宽度 = ``round(width * custom_height / height)``
     - 两个都给 → 拉伸到 ``(custom_width, custom_height)``
+
+    ⚠️ **返回的宽高一定都是偶数**（对齐到 2）——
+    yuv420p 编码器要求宽高是 2 的倍数，而核心的
+    ``VideoFromComponents.save_to()`` **不做任何对齐**，
+    直接把张量尺寸塞给编码器，奇数尺寸必然编码失败。
+    详见模块 docstring 的「为什么要对齐到 2」。
+
+    对齐方式是**向内取整**（``v - v % 2``），不改变用户填的那个维度
+    （只给宽度时，高度被向内取整；宽度保持用户填的值）。
     """
     try:
         custom_width = int(custom_width or 0)
@@ -89,19 +108,43 @@ def target_size(width, height, custom_width, custom_height):
 
     if custom_height <= 0:
         # 只给了宽度 → 高度按原比例
-        new_w = custom_width
-        new_h = int(round(height * (custom_width / width)))
+        # ⚠️ 先把**用户填的宽度**对齐，再按比例算高度——
+        # 这样"只给一个维度"时宽高比才精确（见下面说明）。
+        new_w = _align_even(custom_width)
+        new_h = int(round(height * (new_w / width)))
     elif custom_width <= 0:
         # 只给了高度 → 宽度按原比例
-        new_h = custom_height
-        new_w = int(round(width * (custom_height / height)))
+        new_h = _align_even(custom_height)
+        new_w = int(round(width * (new_h / height)))
     else:
+        # 两个都给 → 强制拉伸
         new_w = custom_width
         new_h = custom_height
 
-    new_w = max(1, int(new_w))
-    new_h = max(1, int(new_h))
+    new_w = _align_even(max(1, int(new_w)))
+    new_h = _align_even(max(1, int(new_h)))
     return (new_w, new_h)
+
+
+def _align_even(value):
+    """把尺寸**向内**取整到 2 的倍数。
+
+    向内取整（``v - v % 2``）而不是就近取整，是为了保证
+    缩放后的画面**不会超出**用户要求的尺寸——
+    往外取整会让 260 变成 262，超出用户填的值。
+
+    最小值是 2：yuv420p 连 1 都不能编码
+    （0 更不行）。输入 <= 0 会被上游挡掉，这里只是兜底。
+    """
+    try:
+        value = int(value)
+    except Exception:
+        value = 2
+    if value <= 0:
+        return 2
+    aligned = value - (value % _ALIGNMENT)
+    return aligned if aligned >= _ALIGNMENT else _ALIGNMENT
+
 
 
 def scale_frames(images, width, height):

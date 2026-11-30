@@ -303,13 +303,21 @@ is far too expensive.
 
 **Two deliberate differences from VHS semantics:**
 
-1. **No 8-pixel alignment.** VHS's `target_size()` rounds width and height up to a
-   multiple of 8 (for encoder compatibility); this package doesn't. Enter 1000 and you
-   get 1000 — an aligned value that's quietly different from what you typed is confusing.
+1. **The result is aligned to 2 (even), not to 8.** yuv420p encoders require both
+   width and height to be multiples of 2 (chroma is sampled in 2×2 blocks), so an odd
+   size **cannot be saved at all**. Core does the same thing
+   (`comfy_api/latest/_input_impl/video_types.py`:
+   `width_alignment = 2 if pix_fmt.startswith(("yuv420p","yuv422p")) else 1`).
+   This package rounds the result **inward** to an even number — enter 260 and you get
+   260, never 262. Not 8: 8 is a VAE downscale multiple, **video encoding has no use
+   for it**, and aligning to 8 would turn "enter 1000 → 1000, enter 260 → 264" into a
+   rule that sometimes changes your number and sometimes doesn't.
 2. **Filling in only one dimension preserves the aspect ratio** (this one matches VHS):
    set only `custom_width` and the height is computed from the original ratio; set only
    `custom_height` and the width follows the ratio; set both and the frames are stretched
-   to exactly that size.
+   to exactly that size. When only one dimension is given, that dimension is aligned to
+   even **first** and the other one is then derived from it, so the aspect ratio stays
+   exact (deriving the ratio from the unaligned value skews it slightly).
 
 **Three implementation details:**
 
@@ -482,10 +490,15 @@ VHS semantics:
 - Scaling runs **after** extraction, so the `images` and `video` outputs have
   **identical** dimensions;
 - The sound track is unaffected (resolution has nothing to do with audio);
-- **No 8-pixel alignment** (VHS does it for encoder compatibility) — so the
-  computed height may be **odd** (e.g. a 1003×567 source → 480×271), which
-  yuv420p encoders reject. Fill both dimensions if you need even numbers
-  (filling both means stretching).
+- **The result is always aligned to an even size (a multiple of 2).** yuv420p
+  encoders require even width and height, and core's `VideoFromComponents.save_to()`
+  does **no** alignment of its own — it hands the tensor dimensions straight to the
+  encoder, so an odd size can never be saved. This package rounds **inward**
+  (enter 260 and you get 260, never 262).
+  Example: a 1080×1872 source with `custom_width=260` → **260×450** (not 260×451).
+  > v1.0.12 and earlier could produce an odd size, which `Save Video` rejects.
+  > **Since v1.0.13 the result is aligned to even automatically** — you no longer
+  > have to fill in both dimensions to get a savable video.
 
 **Input**
 
